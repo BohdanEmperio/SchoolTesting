@@ -329,7 +329,9 @@ class DatabaseService:
     ):
         """Изменяет имя класса с коррекцией его уровня."""
         if grade_parsed is None or letter is None:
-            match = re.fullmatch(r"\s*(\d{1,2})\s*([A-Za-zА-Яа-яЁё])\s*", new_name or "")
+            match = re.fullmatch(
+                r"\s*(\d{1,2})\s*([A-Za-zА-Яа-яЁё])\s*", new_name or ""
+            )
             if not match:
                 raise ValueError("Введите класс в формате «5Б» (номер и одна буква).")
             grade_parsed = int(match.group(1))
@@ -889,6 +891,172 @@ class DatabaseService:
             )
             return questions, scales, meta
 
+    @staticmethod
+    def _write_test_structure(
+        cursor,
+        test_id_str: str,
+        questions: List[Dict],
+        scales: List[Dict],
+    ) -> None:
+        """Записывает вопросы, медиа и шкалы методики в рамках открытой транзакции."""
+        order_to_qid: Dict[int, str] = {}
+        for q in questions:
+            opt_data = q["options"]
+            if isinstance(opt_data, str):
+                opt_data = json.loads(opt_data)
+            media_content = q.get("media_content", {})
+            if isinstance(media_content, str):
+                media_content = json.loads(media_content)
+
+            cursor.execute(
+                """
+                INSERT INTO test_questions
+                (
+                    test_id, question_text, question_type, order_index,
+                    options, media_content, is_active
+                )
+                VALUES (%s, %s, %s::psychology.question_type_enum,
+                        %s, %s::jsonb, %s::jsonb, TRUE)
+                RETURNING id, order_index;
+                """,
+                (
+                    test_id_str,
+                    q["text"],
+                    q.get("question_type", "single_choice"),
+                    int(q["order"]),
+                    json.dumps(opt_data, ensure_ascii=False),
+                    json.dumps(media_content, ensure_ascii=False),
+                ),
+            )
+
+            row = cursor.fetchone()
+            if row:
+                order_to_qid[int(row[1])] = str(row[0])
+
+                for asset in q.get("media_assets", []):
+                    cursor.execute(
+                        """
+                        INSERT INTO test_question_media (
+                            question_id, media_key, media_role, option_id,
+                            file_name, mime_type, file_data
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s);
+                        """,
+                        (
+                            str(row[0]),
+                            str(asset["key"]),
+                            str(asset["role"]),
+                            asset.get("option_id"),
+                            str(asset["file_name"]),
+                            str(asset["mime_type"]),
+                            bytes(asset["data"]),
+                        ),
+                    )
+
+        for idx, s in enumerate(scales):
+            scale_num_match = re.search(r"^\s*(\d+)", str(s["name"]))
+            scale_num = int(scale_num_match.group(1)) if scale_num_match else (idx + 1)
+            scale_code = f"SCALE_{scale_num}"
+
+            raw_mapping = str(s.get("mapping", "")).replace(" ", "")
+            q_indices = [
+                int(x.strip()) for x in raw_mapping.split(",") if x.strip().isdigit()
+            ]
+
+            if not q_indices:
+                raise ValueError(
+                    f"Шкала «{s['name']}»: не указаны номера вопросов. "
+                    "Сохранение отменено, чтобы не потерять ключ методики."
+                )
+            missing = [n for n in q_indices if n not in order_to_qid]
+            if missing:
+                raise ValueError(
+                    f"Шкала «{s['name']}»: нет вопросов с номерами {missing}."
+                )
+
+            cursor.execute(
+                """
+                INSERT INTO test_scales
+                (
+                    test_id, scale_name, scale_code, min_score, max_score,
+                    interpretation, coefficient, is_active
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
+                RETURNING id;
+                """,
+                (
+                    test_id_str,
+                    s["name"],
+                    scale_code,
+                    int(s.get("min", 0)),
+                    float(s["max"]),
+                    s["interpretation"],
+                    float(s.get("coef", 1.0)),
+                ),
+            )
+            scale_id = str(cursor.fetchone()[0])
+
+            for q_order in q_indices:
+                cursor.execute(
+                    """
+                    INSERT INTO question_scale_mapping (question_id, scale_id, weight)
+                    VALUES (%s, %s, 1.0)
+                    ON CONFLICT (question_id, scale_id) DO NOTHING;
+                    """,
+                    (order_to_qid[q_order], scale_id),
+                )
+
+    def create_test_with_structure(
+        self,
+        code: str,
+        name: str,
+        desc: str,
+        instructions: str,
+        config: Optional[Dict[str, Any]],
+        questions: List[Dict],
+        scales: List[Dict],
+    ) -> str:
+        """Атомарно создаёт новую методику вместе с вопросами, медиа и шкалами."""
+        logger.info(
+            f"Атомарное создание методики '{code}'. "
+            f"Вопросов: {len(questions)}, Шкал: {len(scales)}."
+        )
+
+        with self.get_connection() as connection:
+            connection.autocommit = False
+            cursor = connection.cursor()
+            try:
+                cursor.execute(f"SET search_path TO {settings.DB_SCHEMA}, public;")
+                cursor.execute(
+                    """
+                    INSERT INTO psychological_tests (
+                        test_code, test_name, description, instructions, config, is_active
+                    )
+                    VALUES (%s, %s, %s, %s, %s::jsonb, TRUE)
+                    RETURNING id;
+                    """,
+                    (
+                        code,
+                        name,
+                        desc,
+                        instructions,
+                        json.dumps(config or {}, ensure_ascii=False),
+                    ),
+                )
+                test_id_str = str(cursor.fetchone()[0])
+                self._write_test_structure(cursor, test_id_str, questions, scales)
+                connection.commit()
+                logger.info(
+                    f"💎 УСПЕХ: Методика '{name}' ({test_id_str}) создана атомарно."
+                )
+                return test_id_str
+            except Exception as e:
+                connection.rollback()
+                logger.error(f"❌ Ошибка атомарного создания методики '{code}': {e}")
+                raise e
+            finally:
+                cursor.close()
+
     def save_test_structure(
         self,
         test_id: str,
@@ -968,120 +1136,7 @@ class DatabaseService:
                 )
 
                 # 1. Новая активная версия вопросов
-                order_to_qid: Dict[int, str] = {}
-                for q in questions:
-                    opt_data = q["options"]
-                    if isinstance(opt_data, str):
-                        opt_data = json.loads(opt_data)
-                    media_content = q.get("media_content", {})
-                    if isinstance(media_content, str):
-                        media_content = json.loads(media_content)
-
-                    cursor.execute(
-                        """
-                        INSERT INTO test_questions
-                        (
-                            test_id, question_text, question_type, order_index,
-                            options, media_content, is_active
-                        )
-                        VALUES (%s, %s, %s::psychology.question_type_enum,
-                                %s, %s::jsonb, %s::jsonb, TRUE)
-                        RETURNING id, order_index;
-                    """,
-                        (
-                            test_id_str,
-                            q["text"],
-                            q.get("question_type", "single_choice"),
-                            int(q["order"]),
-                            json.dumps(opt_data, ensure_ascii=False),
-                            json.dumps(media_content, ensure_ascii=False),
-                        ),
-                    )
-
-                    row = cursor.fetchone()
-                    if row:
-                        order_to_qid[int(row[1])] = str(row[0])
-
-                        for asset in q.get("media_assets", []):
-                            cursor.execute(
-                                """
-                                    INSERT INTO test_question_media (
-                                        question_id, media_key, media_role, option_id,
-                                        file_name, mime_type, file_data
-                                    )
-                                    VALUES (%s, %s, %s, %s, %s, %s, %s);
-                                """,
-                                (
-                                    str(row[0]),
-                                    str(asset["key"]),
-                                    str(asset["role"]),
-                                    asset.get("option_id"),
-                                    str(asset["file_name"]),
-                                    str(asset["mime_type"]),
-                                    bytes(asset["data"]),
-                                ),
-                            )
-
-                # 2. Шкалы и привязка вопросов к ним
-                for idx, s in enumerate(scales):
-                    # Номер шкалы из названия: '1. Демонстративность' -> 1
-                    scale_num_match = re.search(r"^\s*(\d+)", str(s["name"]))
-                    scale_num = (
-                        int(scale_num_match.group(1)) if scale_num_match else (idx + 1)
-                    )
-                    scale_code = f"SCALE_{scale_num}"
-
-                    raw_mapping = str(s.get("mapping", "")).replace(" ", "")
-                    q_indices = [
-                        int(x.strip())
-                        for x in raw_mapping.split(",")
-                        if x.strip().isdigit()
-                    ]
-
-                    # ✅ Защита ключа: шкала без вопросов или с несуществующими номерами
-                    # отменяет всё сохранение (транзакция откатывается).
-                    if not q_indices:
-                        raise ValueError(
-                            f"Шкала «{s['name']}»: не указаны номера вопросов. "
-                            "Сохранение отменено, чтобы не потерять ключ методики."
-                        )
-                    missing = [n for n in q_indices if n not in order_to_qid]
-                    if missing:
-                        raise ValueError(
-                            f"Шкала «{s['name']}»: нет вопросов с номерами {missing}."
-                        )
-
-                    cursor.execute(
-                        """
-                        INSERT INTO test_scales
-                        (
-                            test_id, scale_name, scale_code, min_score, max_score,
-                            interpretation, coefficient, is_active
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
-                        RETURNING id;
-                    """,
-                        (
-                            test_id_str,
-                            s["name"],
-                            scale_code,
-                            int(s.get("min", 0)),
-                            float(s["max"]),
-                            s["interpretation"],
-                            float(s.get("coef", 1.0)),
-                        ),
-                    )
-                    scale_id = str(cursor.fetchone()[0])
-
-                    for q_order in q_indices:
-                        cursor.execute(
-                            """
-                            INSERT INTO question_scale_mapping (question_id, scale_id, weight)
-                            VALUES (%s, %s, 1.0)
-                            ON CONFLICT (question_id, scale_id) DO NOTHING;
-                        """,
-                            (order_to_qid[q_order], scale_id),
-                        )
+                self._write_test_structure(cursor, test_id_str, questions, scales)
 
                 connection.commit()
                 logger.info(
@@ -1097,25 +1152,22 @@ class DatabaseService:
             finally:
                 cursor.close()
 
-    def save_complex_test(self, header: Dict, content: List, assessment: List):
+    def save_complex_test(self, header: Dict, content: List, assessment: List) -> str:
         """
-        Усовершенствованная сборка теста.
-        Принимает header, в котором теперь лежат и 'desc', и 'instructions'.
+        Усовершенствованная сборка теста в одной транзакции.
+        При ошибке вопросы, шкалы и сама запись методики не сохраняются.
         """
-        # Извлекаем данные из словаря header
         code = header.get("code", "PDF_IMPORT")
         name = header.get("name", "Новый тест")
         desc = header.get("desc", "")
-        # ✅ Получаем инструкцию, если её нет — ставим пустую строку
         instr = header.get("instructions", "")
+        config = header.get("config")
 
-        # Создаем «шапку» теста (убедись, что твой add_test принимает 4 аргумента!)
-        generated_id = self.add_test(code, name, desc, instr)
-
-        # Сохраняем вопросы и шкалы
-        self.save_test_structure(generated_id, content, assessment)
-
+        test_id = self.create_test_with_structure(
+            code, name, desc, instr, config, content, assessment
+        )
         logger.info(f"✅ Тест '{name}' со всеми описаниями успешно сохранен в БД.")
+        return test_id
 
     # ==========================================================================
     # 🏁 [БЛОК 5] : ДВИЖОК АКТИВНОГО ТЕСТИРОВАНИЯ
@@ -1203,7 +1255,7 @@ class DatabaseService:
                 SELECT q.id, q.question_text 
                 FROM psychology.test_questions q
                 JOIN psychology.test_sessions s ON s.test_id = q.test_id
-                WHERE s.id = %s AND q.order_index = %s
+                WHERE s.id = %s AND q.order_index = %s AND q.is_active = TRUE
                 LIMIT 1;
             """
             with self.get_cursor() as cur:
@@ -2033,6 +2085,23 @@ class DatabaseService:
                 "DELETE FROM psychology.notifications WHERE id = %s", (n_id,)
             )
 
+    @staticmethod
+    def _format_sql_value(value: Any) -> str:
+        """Форматирует значение Python для вставки в SQL-дамп."""
+        if value is None:
+            return "NULL"
+        if isinstance(value, bool):
+            return "TRUE" if value else "FALSE"
+        if isinstance(value, (int, float)):
+            return str(value)
+        if isinstance(value, (bytes, memoryview)):
+            return f"decode('{bytes(value).hex()}', 'hex')"
+        if isinstance(value, (dict, list)):
+            esc_json = json.dumps(value, ensure_ascii=False).replace("'", "''")
+            return f"'{esc_json}'::jsonb"
+        esc_text = str(value).replace("'", "''")
+        return f"'{esc_text}'"
+
     # ==========================================================================
     # 💾 [БЛОК: ОБСЛУЖИВАНИЕ, БЭКАПЫ И АУДИТ 152-ФЗ]
     # ==========================================================================
@@ -2119,6 +2188,7 @@ class DatabaseService:
                     "data_processing_consent",
                     "psychological_tests",
                     "test_questions",
+                    "test_question_media",
                     "test_scales",
                     "question_scale_mapping",
                     "test_sessions",
@@ -2127,6 +2197,7 @@ class DatabaseService:
                     "scale_results",
                     "test_reports",
                     "notifications",
+                    "audit_logs",
                 ]
 
                 with self.get_cursor() as cur:
@@ -2146,26 +2217,7 @@ class DatabaseService:
                             colnames = [d[0] for d in cur.description]
                             f.write(f"-- Таблица: {tbl} (записей: {len(rows)})\n")
                             for r in rows:
-                                vals = []
-                                for v in r:
-                                    if v is None:
-                                        vals.append("NULL")
-                                    elif isinstance(v, (int, float)):
-                                        vals.append(str(v))
-                                    elif isinstance(v, bool):
-                                        vals.append("TRUE" if v else "FALSE")
-                                    elif isinstance(v, (bytes, memoryview)):
-                                        vals.append(
-                                            f"decode('{bytes(v).hex()}', 'hex')"
-                                        )
-                                    elif isinstance(v, dict):
-                                        esc_json = json.dumps(
-                                            v, ensure_ascii=False
-                                        ).replace("'", "''")
-                                        vals.append(f"'{esc_json}'::jsonb")
-                                    else:
-                                        esc_text = str(v).replace("'", "''")
-                                        vals.append(f"'{esc_text}'")
+                                vals = [self._format_sql_value(v) for v in r]
                                 cols_sql = ", ".join(colnames)
                                 vals_sql = ", ".join(vals)
                                 f.write(

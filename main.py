@@ -26,17 +26,38 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def _set_windows_app_user_model_id():
+    if sys.platform != "win32":
+        return
+
+    import ctypes
+
+    set_app_id = ctypes.WinDLL("shell32").SetCurrentProcessExplicitAppUserModelID
+    set_app_id.argtypes = [ctypes.c_wchar_p]
+    set_app_id.restype = ctypes.c_long
+    result = set_app_id("SchoolTesting.SchoolPsychologyTestingApp")
+    if result < 0:
+        raise OSError(
+            f"Unable to set Windows application ID (HRESULT 0x{result & 0xFFFFFFFF:08X})"
+        )
+
+
 def main():
     """Точка входа с отложенной загрузкой тяжелых библиотек."""
     try:
         logger.info("🚀 Старт инициализации...")
 
+        _set_windows_app_user_model_id()
+
         # 1. Загружаем GUI ядро (оно легкое)
         from PySide6.QtGui import QColor, QFont, QPalette
         from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+        from src.gui.app_icon import load_app_icon
         from src.gui.styles.live_reload import StyleSheetReloader
 
         app = QApplication(sys.argv)
+        app.setWindowIcon(load_app_icon())
         _style_reloader = StyleSheetReloader(app)
         app.setStyle("Fusion")
         app.setFont(QFont("Segoe UI", 10))

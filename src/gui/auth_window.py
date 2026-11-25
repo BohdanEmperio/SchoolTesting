@@ -30,14 +30,14 @@ from src.services.auth_service import AuthService
 
 class AuthWindow(QDialog):
     """Окно авторизации пользователя"""
-    
+
     login_successful = Signal(dict)
-    
+
     def __init__(self, auth_service: AuthService, parent=None):
         super().__init__(parent)
         self.auth_service = auth_service
-        self._user_data = None 
-        
+        self._user_data = None
+
         self.setWindowTitle("Вход в систему")
         self.setStyleSheet(load_stylesheet())
         self.setup_ui()
@@ -47,23 +47,23 @@ class AuthWindow(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(15)
         layout.setContentsMargins(50, 40, 50, 50)
-        
+
         # --- БЛОК 1: ПРИВЕТСТВИЕ ---
         header = QVBoxLayout()
         title = QLabel("🏫 Школьный Психолог")
         title.setObjectName("title")
         title.setAlignment(Qt.AlignCenter)
-        
+
         subtitle = QLabel("Система тестирования")
         subtitle.setObjectName("subtitle")
         subtitle.setAlignment(Qt.AlignCenter)
-        
+
         header.addWidget(title)
         header.addWidget(subtitle)
         layout.addLayout(header)
-        
+
         layout.addSpacing(25)
-        
+
         # --- БЛОК 2: ЛОГИН ---
         layout.addWidget(QLabel("Логин"))
         self.login_input = QLineEdit()
@@ -71,16 +71,18 @@ class AuthWindow(QDialog):
         self.login_input.setMinimumHeight(45)
         self.login_input.returnPressed.connect(self.login)
         layout.addWidget(self.login_input)
-        
+
         # --- БЛОК 3: ПАРОЛЬ ---
         layout.addWidget(QLabel("Пароль"))
         self.password_input = QLineEdit()
-        self.password_input.setObjectName("passwordField")  # Для QSS (padding-right: 35px)
+        self.password_input.setObjectName(
+            "passwordField"
+        )  # Для QSS (padding-right: 35px)
         self.password_input.setPlaceholderText("Введите ваш пароль...")
         self.password_input.setEchoMode(QLineEdit.Password)
         self.password_input.setMinimumHeight(45)
         self.password_input.returnPressed.connect(self.login)
-        
+
         # 👁️ Встроенная кнопка переключения видимости
         self.btn_toggle_password = QPushButton("👁️", self.password_input)
         self.btn_toggle_password.setCursor(Qt.PointingHandCursor)
@@ -105,18 +107,18 @@ class AuthWindow(QDialog):
         pass_layout.setContentsMargins(0, 0, 6, 0)
         pass_layout.addStretch()
         pass_layout.addWidget(self.btn_toggle_password)
-        
+
         layout.addWidget(self.password_input)
-        
+
         layout.addSpacing(15)
-        
+
         # --- БЛОК 4: КНОПКА ВХОДА ---
         self.login_button = QPushButton("Войти в систему")
         self.login_button.setMinimumHeight(50)
         self.login_button.setCursor(Qt.PointingHandCursor)
         self.login_button.clicked.connect(self.login)
         layout.addWidget(self.login_button)
-        
+
         # --- БЛОК 5: ПЕРВИЧНАЯ НАСТРОЙКА (только если нет администратора) ---
         # Раньше здесь всегда была кнопка «Создать аккаунт», через которую
         # любой мог стать администратором. Теперь кнопка создаётся всегда,
@@ -134,13 +136,13 @@ class AuthWindow(QDialog):
         reg_layout.addWidget(self.register_button)
         reg_layout.addStretch()
         layout.addLayout(reg_layout)
-        
+
         # --- БЛОК 6: СТАТУС ---
         self.status_label = QLabel("")
         self.status_label.setObjectName("status_error")
         self.status_label.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.status_label)
-        
+
         self.setLayout(layout)
         self.setFixedSize(480, 580)
 
@@ -167,7 +169,7 @@ class AuthWindow(QDialog):
             self.password_input.setEchoMode(QLineEdit.Password)
             self.btn_toggle_password.setText("👁️")
             self.btn_toggle_password.setToolTip("Показать пароль")
-            
+
         self.password_input.setFocus()
 
     def show_register_window(self):
@@ -189,11 +191,11 @@ class AuthWindow(QDialog):
     @Slot()
     def login(self):
         l_text = self.login_input.text().strip()
-        p_text = self.password_input.text().strip()
+        p_text = self.password_input.text()
         if not l_text or not p_text:
             self.status_label.setText("⚠️ Введите данные")
             return
-        
+
         user = self.auth_service.authenticate_user(l_text, p_text)
         if user:
             self._user_data = user

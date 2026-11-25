@@ -1,3 +1,4 @@
+# src/services/tests_service.py
 """Сервис для работы с психологическими тестами.
 
 Назначение: выделить логику методик и результатов из DatabaseService в
@@ -66,6 +67,22 @@ class TestsService:
         self._require_role(self._STAFF_ROLES, "создание методики")
         return self.db.add_test(code, name, desc, instructions, config)
 
+    def create_test_with_structure(
+        self,
+        code: str,
+        name: str,
+        desc: str,
+        instructions: str,
+        config: Optional[Dict[str, Any]],
+        questions: List[Dict[str, Any]],
+        scales: List[Dict[str, Any]],
+    ) -> str:
+        """Атомарно создаёт методику и её структуру."""
+        self._require_role(self._STAFF_ROLES, "создание методики")
+        return self.db.create_test_with_structure(
+            code, name, desc, instructions, config, questions, scales
+        )
+
     def update_test_metadata(
         self,
         test_id: str,
@@ -105,12 +122,8 @@ class TestsService:
     def create_test_session(self, student_id: str, test_id: str) -> str:
         """Создает сессию прохождения теста."""
         self._require_role(self._TEST_ROLES, "создание сессии тестирования")
-        if (
-            self.actor_role == "student"
-            and (
-                self.actor_student_id is None
-                or str(student_id) != self.actor_student_id
-            )
+        if self.actor_role == "student" and (
+            self.actor_student_id is None or str(student_id) != self.actor_student_id
         ):
             raise PermissionError("Ученик может создавать сессию только для себя.")
         return self.db.create_test_session(student_id, test_id)
@@ -146,7 +159,9 @@ class TestsService:
             answer_data,
         )
 
-    def finalize_test_and_calculate(self, session_id: str, test_id: Optional[str] = None) -> None:
+    def finalize_test_and_calculate(
+        self, session_id: str, test_id: Optional[str] = None
+    ) -> None:
         """Завершает тест и вычисляет итоговые результаты."""
         self._require_session_access(session_id, "завершение сессии тестирования")
         self.db.finalize_test_and_calculate(session_id, test_id)
@@ -154,12 +169,8 @@ class TestsService:
     def get_student_results(self, student_uuid: str) -> List[Tuple]:
         """Возвращает результаты тестирования для ученика."""
         self._require_role(self._TEST_ROLES, "просмотр результатов ученика")
-        if (
-            self.actor_role == "student"
-            and (
-                self.actor_student_id is None
-                or str(student_uuid) != self.actor_student_id
-            )
+        if self.actor_role == "student" and (
+            self.actor_student_id is None or str(student_uuid) != self.actor_student_id
         ):
             raise PermissionError("Ученик может просматривать только свои результаты.")
         return self.db.get_student_results(student_uuid)

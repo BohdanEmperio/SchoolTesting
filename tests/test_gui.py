@@ -4,10 +4,16 @@
 Тесты графического интерфейса
 """
 
-
 import pytest
 
 pytestmark = pytest.mark.gui
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    from PySide6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
 
 
 class TestGUI:
@@ -30,3 +36,15 @@ class TestGUI:
         from src.gui.auth_window import AuthWindow
 
         assert AuthWindow is not None
+
+    def test_application_icon_loads_at_high_resolution(self, qapp):
+        from src.gui.app_icon import load_app_icon
+        from PySide6.QtWidgets import QWidget
+
+        assert qapp is not None
+        icon = load_app_icon()
+
+        assert not icon.isNull()
+        assert 512 in {size.width() for size in icon.availableSizes()}
+        qapp.setWindowIcon(icon)
+        assert not QWidget().windowIcon().isNull()

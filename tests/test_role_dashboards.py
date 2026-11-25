@@ -2,6 +2,7 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+
 import pytest
 from PySide6.QtWidgets import (
     QApplication,
@@ -11,10 +12,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+
 from src.gui.admin.admin_dashboard import AdminDashboard, StudentDialog
 from src.gui.psychologist.psychologist_dashboard import PsychologistDashboard
 from src.gui.student.student_dashboard import StudentDashboard
 from src.services.tests_service import TestsService as RoleAwareTestsService
+
+from datetime import date
+from PySide6.QtCore import QDate
 
 
 class DashboardDatabase:
@@ -196,9 +201,7 @@ def test_psychologist_can_register_student_from_dashboard(
     )
     dashboard.on_add_student_clicked()
 
-    expected_method = (
-        "add_student_with_account" if create_account else "add_student"
-    )
+    expected_method = "add_student_with_account" if create_account else "add_student"
     assert [call[0] for call in database.calls] == [expected_method]
     assert hashed_passwords == (["Student123!"] if create_account else [])
     dashboard.close()
@@ -220,6 +223,65 @@ def test_student_dashboard_loads_results_for_linked_student(qapp):
     assert ("get_student_profile", "student-user-id") in database.calls
     assert ("get_available_tests",) in database.calls
     assert ("get_student_results", "student-id") in database.calls
+    dashboard.close()
+
+
+def test_editing_student_preserves_birth_date_and_gender(qapp, monkeypatch):
+    class EditStudentDatabase(DashboardDatabase):
+        def get_students_by_class(self, class_id=None):
+            return [
+                (
+                    "student-1",
+                    "2026-ABC123",
+                    "Иван".encode("utf-8"),
+                    "Иванов".encode("utf-8"),
+                    "Иванович".encode("utf-8"),
+                    date(2012, 3, 10),
+                    None,
+                    "5Б",
+                )
+            ]
+
+        def get_student_consent(self, student_id):
+            self.calls.append(("get_student_consent", student_id))
+            return True
+
+        def update_student(self, *args):
+            self.calls.append(("update_student", args))
+
+        def set_student_consent(self, *args):
+            self.calls.append(("set_student_consent", args))
+
+    database = EditStudentDatabase()
+    dashboard = PsychologistDashboard(
+        None,
+        database,
+        {"id": "psychologist-id", "login": "psychologist", "role": "psychologist"},
+    )
+    refresh_calls = []
+    monkeypatch.setattr(
+        dashboard, "manual_refresh_all", lambda: refresh_calls.append(1)
+    )
+
+    captured = {}
+
+    def accept_edit_dialog(dialog):
+        captured["date"] = dialog.in_bdate.date()
+        captured["gender"] = dialog.in_gender.currentText()
+        dialog.do_validate()
+        return dialog.result()
+
+    monkeypatch.setattr(StudentDialog, "exec", accept_edit_dialog)
+
+    dashboard.students_table.selectRow(0)
+    dashboard.on_edit_student_clicked()
+
+    assert captured["date"] == QDate(2012, 3, 10)
+    assert captured["gender"] == "Не указан"
+    update_call = next(call for call in database.calls if call[0] == "update_student")
+    assert update_call[1][4] == "2012-03-10"
+    assert update_call[1][5] == "Не указан"
+    assert len(refresh_calls) == 1
     dashboard.close()
 
 
@@ -277,3 +339,170 @@ def test_student_test_view_uses_owned_session_service(qapp, monkeypatch):
     ]
     assert dialog.result() == QDialog.Accepted
     dialog.close()
+
+
+def test_test_editor_keeps_test_id_none_when_initial_save_fails(qapp, monkeypatch):
+    from src.gui.admin.admin_dashboard import TestEditorDialog
+
+    class EditorDatabase:
+        def __init__(self):
+            self.calls = []
+
+        def create_test_with_structure(
+            self, code, name, desc, instr, config, questions, scales
+        ):
+            self.calls.append(
+                ("create_test_with_structure", code, scales[0]["mapping"])
+            )
+            if not scales[0]["mapping"]:
+                raise ValueError("Шкала: не указаны номера вопросов.")
+            return "00000000-0000-0000-0000-000000000099"
+
+        def save_test_structure(self, *args, **kwargs):
+            raise AssertionError(
+                "Не должно вызываться при повторной попытке создания нового теста"
+            )
+
+    database = EditorDatabase()
+    dialog = TestEditorDialog(database)
+    dialog.e_code.setText("OSR_NEW")
+    dialog.e_name.setText("Новая методика")
+    dialog.add_q_row({"text": "Утверждение 1", "options": {"Да": 1, "Нет": 0}})
+    dialog.add_s_row(
+        {
+            "name": "1. Шкала",
+            "mapping": "",
+            "min": 0,
+            "max": 10,
+            "coef": 1.0,
+            "interpretation": "Ок",
+        }
+    )
+
+    monkeypatch.setattr(
+        "src.gui.admin.admin_dashboard.QMessageBox.critical", lambda *args: None
+    )
+    monkeypatch.setattr(
+        "src.gui.admin.admin_dashboard.QMessageBox.information", lambda *args: None
+    )
+
+    dialog.on_save()
+    assert dialog.test_id is None
+    assert dialog.result() != QDialog.Accepted
+
+    dialog.tbl_s.item(0, 1).setText("1")
+    dialog.on_save()
+    assert dialog.test_id == "00000000-0000-0000-0000-000000000099"
+    assert dialog.result() == QDialog.Accepted
+    assert [call[0] for call in database.calls] == [
+        "create_test_with_structure",
+        "create_test_with_structure",
+    ]
+    dialog.close()
+
+
+def test_auth_window_does_not_strip_password_whitespace(qapp):
+    from src.gui.auth_window import AuthWindow
+
+    class FakeAuth:
+        def __init__(self):
+            self.attempts = []
+
+        def has_active_admin(self):
+            return True
+
+        def authenticate_user(self, login, password):
+            self.attempts.append((login, password))
+            return {"id": "u1", "login": login, "role": "admin"}
+
+    auth = FakeAuth()
+    window = AuthWindow(auth)
+    window.login_input.setText("  admin_1  ")
+    window.password_input.setText(" pass with space ")
+    window.login()
+
+    assert auth.attempts == [("admin_1", " pass with space ")]
+    window.close()
+
+
+def test_student_logout_calls_main_window_logout(qapp):
+    class ParentMainWindow(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.logout_called = False
+
+        def logout(self):
+            self.logout_called = True
+
+    parent = ParentMainWindow()
+    dashboard = StudentDashboard(
+        None,
+        DashboardDatabase(),
+        {
+            "id": "student-user-id",
+            "student_id": "student-id",
+            "login": "student",
+            "role": "student",
+        },
+        parent=parent,
+    )
+
+    dashboard._handle_logout()
+
+    assert parent.logout_called is True
+    dashboard.close()
+    parent.close()
+
+
+def test_admin_main_tab_loads_test_count_from_database(qapp):
+    from contextlib import contextmanager
+    from PySide6.QtWidgets import QLabel
+
+    class StatsDatabase(DashboardDatabase):
+        @contextmanager
+        def get_cursor(self):
+            class FakeCursor:
+                def execute(self, *_args):
+                    pass
+
+                def fetchone(self):
+                    return (5, 3, 42, 7)
+
+            yield FakeCursor()
+
+    class MainTabOnlyDashboard(AdminDashboard):
+        def create_users_tab(self):
+            return QWidget()
+
+        def create_classes_tab(self):
+            return QWidget()
+
+        def create_students_tab(self):
+            return QWidget()
+
+        def create_results_tab(self):
+            return QWidget()
+
+        def create_tests_tab(self):
+            return QWidget()
+
+        def create_schools_tab(self):
+            return QWidget()
+
+        def create_settings_tab(self):
+            return QWidget()
+
+        def update_notif_counter(self):
+            pass
+
+    dashboard = MainTabOnlyDashboard(
+        None,
+        StatsDatabase(),
+        {"id": "admin-id", "login": "admin", "role": "admin"},
+    )
+    main_tab = dashboard.tabs.widget(0)
+    label_texts = [label.text() for label in main_tab.findChildren(QLabel)]
+
+    assert "7" in label_texts
+    assert "42" in label_texts
+    dashboard.close()
