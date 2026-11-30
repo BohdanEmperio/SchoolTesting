@@ -66,6 +66,7 @@ class StudentDashboard(QWidget):
             db_service,
             actor_role=self.user_data.get("role"),
             actor_student_id=self.user_data.get("student_id"),
+            actor_user_id=self.user_data.get("id"),
         )
 
         # Инициализация ссылок на UI элементы

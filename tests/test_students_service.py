@@ -17,6 +17,53 @@ class FakeDatabase:
         return record_call
 
 
+class AuditedFakeDatabase(FakeDatabase):
+    def __init__(self):
+        super().__init__()
+        self.audit_calls = []
+
+    def log_audit_event(self, action, **kwargs):
+        self.audit_calls.append((action, kwargs))
+
+
+def test_student_profile_audit_uses_actor_without_logging_personal_data():
+    database = AuditedFakeDatabase()
+    service = StudentsService(
+        database, actor_role="psychologist", actor_user_id="staff-id"
+    )
+
+    service.update_student(
+        "student-id", "First", "Last", "Middle", "2016-01-01", "F", "class-id"
+    )
+
+    assert database.audit_calls == [
+        (
+            "UPDATE_STUDENT",
+            {
+                "table_name": "students",
+                "user_id": "staff-id",
+                "record_id": "student-id",
+                "old_values": None,
+                "new_values": {"profile_updated": True},
+            },
+        )
+    ]
+
+
+def test_missing_audit_method_is_ignored_for_dynamic_database_fakes():
+    database = FakeDatabase()
+    service = StudentsService(database, actor_role="psychologist")
+
+    service.add_student("code", "First", "Last", "", "2016-01-01", "F", "class-id")
+
+    assert database.calls == [
+        (
+            "add_student",
+            ("code", "First", "Last", "", "2016-01-01", "F", "class-id", False),
+        )
+    ]
+
+
 def test_psychologist_can_register_student_with_account():
     database = FakeDatabase()
     service = StudentsService(database, actor_role="psychologist")

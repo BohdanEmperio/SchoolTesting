@@ -249,18 +249,19 @@ class TestTakingView(QDialog):
         media_content = question.get("media_content") or {}
         if isinstance(media_content, str):
             media_content = json.loads(media_content)
-        prompt_keys = set(media_content.get("prompt_images", []))
         assets = {
             str(asset["key"]): asset
             for asset in question.get("media_assets", [])
         }
+        rendered_count = 0
         for media_key in media_content.get("prompt_images", []):
             asset = assets.get(str(media_key))
             if asset:
                 self.prompt_images_layout.addWidget(
                     self._image_widget(asset, "Рисунок к заданию")
                 )
-        self.prompt_images_area.setVisible(bool(prompt_keys))
+                rendered_count += 1
+        self.prompt_images_area.setVisible(rendered_count > 0)
 
     @staticmethod
     def _image_widget(asset: Dict[str, Any], fallback: str) -> QLabel:

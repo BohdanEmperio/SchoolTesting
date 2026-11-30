@@ -36,6 +36,10 @@ def test_update_class_updates_grade_and_letter():
 class FakeDatabase:
     def __init__(self):
         self.calls = []
+        self.audit_calls = []
+
+    def log_audit_event(self, action, **kwargs):
+        self.audit_calls.append((action, kwargs))
 
     def get_all_classes(self):
         self.calls.append(("get_all_classes",))
@@ -103,3 +107,25 @@ def test_admin_can_delete_class():
     service.delete_class("class-id")
 
     assert database.calls == [("delete_class", "class-id")]
+
+
+def test_class_mutation_audit_includes_actor_and_created_record():
+    database = FakeDatabase()
+    service = ClassesService(
+        database, actor_role="psychologist", actor_user_id="staff-id"
+    )
+
+    assert service.add_class("5Б", 5, "Б") == "new-class-id"
+
+    assert database.audit_calls == [
+        (
+            "CREATE_CLASS",
+            {
+                "table_name": "classes",
+                "user_id": "staff-id",
+                "record_id": "new-class-id",
+                "old_values": None,
+                "new_values": {"title": "5Б", "parallel": 5, "letter": "Б"},
+            },
+        )
+    ]

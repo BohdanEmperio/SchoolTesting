@@ -32,6 +32,7 @@ import pdfplumber
 from psycopg2 import pool
 
 from config.settings import settings
+from src.services.encryption_service import EncryptionService
 
 # Настройка глобального регистратора системных событий
 logger = logging.getLogger(__name__)
@@ -97,6 +98,15 @@ class DatabaseService:
             logger.debug(
                 "DatabaseService: Пул уже активен, повторная инициализация пропущена."
             )
+
+    @property
+    def encryption_service(self) -> EncryptionService:
+        """Ленивое получение сервиса шифрования (совместимо с object.__new__ в тестах)."""
+        service = getattr(self, "_encryption_service", None)
+        if service is None:
+            service = EncryptionService()
+            self._encryption_service = service
+        return service
 
     def ping(self) -> bool:
         """Проверка корректности подключения к PostgreSQL без полной инициализации бизнес-логики."""
@@ -356,10 +366,7 @@ class DatabaseService:
     # ==========================================================================
 
     def get_students_by_class(self, class_filter_uuid: str = None) -> List[Tuple]:
-        """
-        Выборка учеников. Теперь возвращает ПОЛНЫЙ набор данных (12 колонок).
-        Порядок: id, code, first_enc, last_enc, middle_enc, b_date, gender, class_name...
-        """
+        """Возвращает активных учеников с расшифрованными ФИО."""
         query_sql = """
             SELECT 
                 s.id,               -- [0]
@@ -380,12 +387,23 @@ class DatabaseService:
             args_val.append(class_filter_uuid)
 
         with self.get_cursor() as cursor:
-            # Сортировка по фамилии в БД (байты тоже сортируются по алфавиту)
-            cursor.execute(query_sql + " ORDER BY s.last_name_enc ASC", args_val)
-            return cursor.fetchall()
+            cursor.execute(query_sql, args_val)
+            rows = cursor.fetchall()
 
-    @staticmethod
+        decrypted_rows = [
+            row[:2]
+            + (
+                self.encryption_service.decrypt(row[2]),
+                self.encryption_service.decrypt(row[3]),
+                self.encryption_service.decrypt(row[4]),
+            )
+            + row[5:]
+            for row in rows
+        ]
+        return sorted(decrypted_rows, key=lambda row: row[3].casefold())
+
     def _insert_student_record(
+        self,
         cursor,
         s_code: str,
         f_name: str,
@@ -397,6 +415,9 @@ class DatabaseService:
     ) -> str:
         """Insert an encrypted student profile inside the caller's transaction."""
         generated_salt = secrets.token_bytes(16)
+        first_name_enc = self.encryption_service.encrypt(f_name)
+        last_name_enc = self.encryption_service.encrypt(l_name)
+        middle_name_enc = self.encryption_service.encrypt_optional(m_name)
 
         cursor.execute(
             """
@@ -409,9 +430,9 @@ class DatabaseService:
             """,
             (
                 str(s_code)[:100],
-                f_name.encode("utf-8"),
-                l_name.encode("utf-8"),
-                m_name.encode("utf-8") if m_name else None,
+                first_name_enc,
+                last_name_enc,
+                middle_name_enc,
                 generated_salt,
                 birth_date,
                 gender,
@@ -510,7 +531,9 @@ class DatabaseService:
         c_id: str,
     ):
         """Обновление ФИО, пола и даты рождения."""
-        m_bytes = m_n.encode("utf-8") if m_n else None
+        first_name_enc = self.encryption_service.encrypt(f_n)
+        last_name_enc = self.encryption_service.encrypt(l_n)
+        middle_name_enc = self.encryption_service.encrypt_optional(m_n)
 
         update_query = """
             UPDATE psychology.students 
@@ -519,9 +542,9 @@ class DatabaseService:
             WHERE id=%s;
         """
         params = (
-            f_n.encode("utf-8"),
-            l_n.encode("utf-8"),
-            m_bytes,
+            first_name_enc,
+            last_name_enc,
+            middle_name_enc,
             birth_date,
             gender,
             c_id,
@@ -603,7 +626,7 @@ class DatabaseService:
             )
 
     def get_student_profile(self, user_uuid: str) -> Optional[Tuple]:
-        """Считывает зашифрованные поля имени через связь users->students."""
+        """Считывает и расшифровывает ФИО ученика через связь users->students."""
         query = """
             SELECT s.first_name_enc, s.last_name_enc, c.class_name
             FROM psychology.users u
@@ -613,7 +636,14 @@ class DatabaseService:
         """
         with self.get_cursor() as cur:
             cur.execute(query, (user_uuid,))
-            return cur.fetchone()
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return (
+                self.encryption_service.decrypt(row[0]),
+                self.encryption_service.decrypt(row[1]),
+                row[2],
+            )
 
     # ==========================================================================
     # 📝 [БЛОК 4] : КОНСТРУКТОР ТЕСТОВ (БИБЛИОТЕКА)
@@ -1641,6 +1671,13 @@ class DatabaseService:
                 logger.error(f"❌ ОШИБКА ОТЧЕТА: Сессия с ID {sess_str} не найдена.")
                 return {"student": None, "answers": [], "summary": None, "scales": []}
 
+            student_info = list(student_info)
+            for field_index in (1, 2, 6):
+                student_info[field_index] = self.encryption_service.decrypt(
+                    student_info[field_index]
+                )
+            student_info = tuple(student_info)
+
             # 2. Список ответов (Связка Вопрос <-> Выбор/Балл)
             # Берем текст выбора из JSONB или начисленный балл
             query_answers = """
@@ -2260,6 +2297,16 @@ class DatabaseService:
                         user_id,
                     ),
                 )
+                self.log_audit_event(
+                    "CREATE_BACKUP",
+                    table_name="backup_logs",
+                    user_id=user_id,
+                    new_values={
+                        "status": status_val,
+                        "backup_path": backup_filepath,
+                    },
+                    cursor=cur,
+                )
         except Exception as log_err:
             logger.error(f"Не удалось записать журнал бэкапа: {log_err}")
 
@@ -2283,7 +2330,9 @@ class DatabaseService:
             logger.error(f"Ошибка получения данных последнего бэкапа: {e}")
         return None
 
-    def export_audit_logs_to_excel(self, output_path: str) -> None:
+    def export_audit_logs_to_excel(
+        self, output_path: str, user_id: Optional[str] = None
+    ) -> None:
         """
         📋 Выгрузка журналов безопасности и аудита действий по 152-ФЗ в Excel.
         Формирует два листа: системные действия пользователей и факты выгрузки протоколов.
@@ -2332,6 +2381,12 @@ class DatabaseService:
         with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
             df_audit.to_excel(writer, sheet_name="Аудит действий", index=False)
             df_reports.to_excel(writer, sheet_name="Выгрузки протоколов", index=False)
+        self.log_audit_event(
+            "EXPORT_AUDIT_LOGS",
+            table_name="audit_logs",
+            user_id=user_id,
+            new_values={"file_path": output_path},
+        )
         logger.info(f"Журнал аудита успешно выгружен: {output_path}")
 
     def change_user_password(self, user_id: str, new_password_hash: str) -> None:
@@ -2376,3 +2431,56 @@ class DatabaseService:
         elif cls._connection_pool:
             cls._connection_pool.closeall()
         cls._connection_pool = None
+
+    @staticmethod
+    def _normalize_optional_uuid(value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return str(uuid.UUID(str(value)))
+
+    # Добавлено 30.11.2026: единая точка записи событий аудита.
+    def log_audit_event(
+        self,
+        action: str,
+        table_name: Optional[str] = None,
+        user_id: Optional[str] = None,
+        record_id: Optional[str] = None,
+        old_values: Optional[Dict[str, Any]] = None,
+        new_values: Optional[Dict[str, Any]] = None,
+        cursor=None,
+    ) -> None:
+        """Фиксирует событие безопасности или работы с ПДн в psychology.audit_logs."""
+        normalized_user_id = self._normalize_optional_uuid(user_id)
+        normalized_record_id = self._normalize_optional_uuid(record_id)
+        old_json = (
+            json.dumps(old_values, ensure_ascii=False)
+            if old_values is not None
+            else None
+        )
+        new_json = (
+            json.dumps(new_values, ensure_ascii=False)
+            if new_values is not None
+            else None
+        )
+
+        sql = """
+            INSERT INTO psychology.audit_logs (
+                user_id, action, table_name, record_id, old_values, new_values
+            )
+            VALUES (%s::uuid, %s, %s, %s::uuid, %s::jsonb, %s::jsonb);
+        """
+        params = (
+            normalized_user_id,
+            action,
+            table_name,
+            normalized_record_id,
+            old_json,
+            new_json,
+        )
+
+        if cursor is not None:
+            cursor.execute(sql, params)
+            return
+
+        with self.get_cursor() as cur:
+            cur.execute(sql, params)

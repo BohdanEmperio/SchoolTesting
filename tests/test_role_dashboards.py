@@ -165,6 +165,30 @@ def test_admin_retains_class_deletion_access(qapp):
     dashboard.close()
 
 
+def test_admin_dashboard_passes_actor_identity_to_services(qapp):
+    database = DashboardDatabase()
+    dashboard = MinimalAdminDashboard(
+        None,
+        database,
+        {
+            "id": "admin-id",
+            "student_id": "student-id",
+            "login": "admin",
+            "role": "admin",
+        },
+    )
+
+    assert dashboard.users_service.db is database
+    assert dashboard.users_service.actor_role == "admin"
+    assert dashboard.users_service.actor_user_id == "admin-id"
+    assert dashboard.classes_service.actor_user_id == "admin-id"
+    assert dashboard.tests_service.db is database
+    assert dashboard.tests_service.actor_role == "admin"
+    assert dashboard.tests_service.actor_student_id == "student-id"
+    assert dashboard.tests_service.actor_user_id == "admin-id"
+    dashboard.close()
+
+
 @pytest.mark.parametrize("create_account", [True, False])
 def test_psychologist_can_register_student_from_dashboard(
     qapp, monkeypatch, create_account
@@ -341,6 +365,79 @@ def test_student_test_view_uses_owned_session_service(qapp, monkeypatch):
     dialog.close()
 
 
+def test_test_taking_view_hides_prompt_images_area_when_assets_are_missing(qapp):
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QImage
+    from src.gui.student.test_taking_view import TestTakingView
+
+    class MediaDatabase(DashboardDatabase):
+        def create_test_session(self, student_id, test_id):
+            return "session-id"
+
+        def get_full_test_questions(self, test_id):
+            image = QImage(10, 10, QImage.Format_RGB32)
+            image.fill(0xFF00AA00)
+            buffer = QBuffer()
+            buffer.open(QIODevice.WriteOnly)
+            image.save(buffer, "PNG")
+            png_bytes = bytes(buffer.data())
+            return [
+                {
+                    "id": "q-1",
+                    "text": "Задание без реальных картинок",
+                    "order": 1,
+                    "question_type": "single_choice",
+                    "options": {
+                        "selection_mode": "single",
+                        "options": [{"id": "o1", "text": "А", "value": 1}],
+                    },
+                    "media_content": {"prompt_images": ["missing-key"]},
+                    "media_assets": [],
+                },
+                {
+                    "id": "q-2",
+                    "text": "Задание с картинкой",
+                    "order": 2,
+                    "question_type": "image_choice",
+                    "options": {
+                        "selection_mode": "single",
+                        "options": [{"id": "o2", "text": "Б", "value": 1}],
+                    },
+                    "media_content": {"prompt_images": ["img-1"]},
+                    "media_assets": [
+                        {
+                            "key": "img-1",
+                            "role": "prompt",
+                            "option_id": None,
+                            "file_name": "img.png",
+                            "mime_type": "image/png",
+                            "data": png_bytes,
+                        }
+                    ],
+                },
+            ]
+
+    service = RoleAwareTestsService(
+        MediaDatabase(), actor_role="student", actor_student_id="student-id"
+    )
+    dialog = TestTakingView(
+        tests_service=service,
+        test_id="test-id",
+        test_name="Media Test",
+        student_id="student-id",
+    )
+
+    assert dialog.prompt_images_area.isHidden()
+    assert dialog.prompt_images_layout.count() == 0
+
+    dialog.current_idx = 1
+    dialog.update_question_on_screen()
+
+    assert not dialog.prompt_images_area.isHidden()
+    assert dialog.prompt_images_layout.count() == 1
+    dialog.close()
+
+
 def test_test_editor_keeps_test_id_none_when_initial_save_fails(qapp, monkeypatch):
     from src.gui.admin.admin_dashboard import TestEditorDialog
 
@@ -506,3 +603,77 @@ def test_admin_main_tab_loads_test_count_from_database(qapp):
     assert "7" in label_texts
     assert "42" in label_texts
     dashboard.close()
+
+
+@pytest.mark.parametrize(
+    "slot_name",
+    [
+        "on_toggle_user_status_clicked",
+        "on_delete_user_clicked",
+        "on_create_backup_clicked",
+        "on_open_backup_folder_clicked",
+        "on_export_audit_clicked",
+        "on_open_app_log_clicked",
+    ],
+)
+def test_psychologist_cannot_invoke_admin_only_slots_directly(
+    psychologist_dashboard, monkeypatch, slot_name
+):
+    warnings = []
+    monkeypatch.setattr(
+        "src.gui.admin.admin_dashboard.QMessageBox.warning",
+        lambda *args: warnings.append(args),
+    )
+
+    getattr(psychologist_dashboard, slot_name)()
+
+    assert warnings
+
+
+def test_notification_dialog_delegates_to_users_service(qapp):
+    from src.gui.admin.admin_dashboard import NotificationDialog
+    from src.services.users_service import UsersService
+
+    class NotificationDatabase:
+        def __init__(self):
+            self.calls = []
+
+        def get_user_notifications(self, user_id, only_unread=False):
+            self.calls.append(("get_user_notifications", user_id, only_unread))
+            return [
+                (
+                    "notif-1",
+                    "Новое сообщение",
+                    "Текст уведомления",
+                    "info",
+                    False,
+                    "2026-11-30 12:00",
+                )
+            ]
+
+        def mark_notification_read(self, notification_id):
+            self.calls.append(("mark_notification_read", notification_id))
+
+        def delete_notification(self, notification_id):
+            self.calls.append(("delete_notification", notification_id))
+
+    database = NotificationDatabase()
+    users_service = UsersService(
+        database, actor_role="psychologist", actor_user_id="psychologist-id"
+    )
+    dialog = NotificationDialog(users_service=users_service, user_id="psychologist-id")
+
+    assert dialog.table.rowCount() == 1
+    dialog.table.selectRow(0)
+    dialog.on_mark_read()
+    dialog.table.selectRow(0)
+    dialog.on_delete()
+
+    assert [call[0] for call in database.calls] == [
+        "get_user_notifications",
+        "mark_notification_read",
+        "get_user_notifications",
+        "delete_notification",
+        "get_user_notifications",
+    ]
+    dialog.close()

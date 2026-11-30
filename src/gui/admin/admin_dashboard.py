@@ -50,6 +50,7 @@ from src.gui.admin.question_editor_dialog import QuestionEditorDialog
 from src.services.classes_service import ClassesService
 from src.services.students_service import StudentsService
 from src.services.users_service import UsersService
+from src.services.tests_service import TestsService
 
 # Настройка логирования для отладки
 logger = logging.getLogger(__name__)
@@ -71,13 +72,24 @@ class AdminDashboard(QWidget):
         self.classes_service = ClassesService(
             db_service,
             actor_role=self.user_data.get("role"),
+            actor_user_id=self.user_data.get("id"),
         )
         self.students_service = StudentsService(
             db_service,
             actor_role=self.user_data.get("role"),
             actor_user_id=self.user_data.get("id"),
         )
-        self.users_service = UsersService(db_service)
+        self.users_service = UsersService(
+            db_service,
+            actor_role=self.user_data.get("role"),
+            actor_user_id=self.user_data.get("id"),
+        )
+        self.tests_service = TestsService(
+            db_service,
+            actor_role=self.user_data.get("role"),
+            actor_student_id=self.user_data.get("student_id"),
+            actor_user_id=self.user_data.get("id"),
+        )
         self.is_admin = self.user_data.get("role") == "admin"
         self.is_psychologist = self.user_data.get("role") == "psychologist"
 
@@ -406,14 +418,7 @@ class AdminDashboard(QWidget):
     @Slot()
     def on_add_user_clicked(self):
         """Создание учётной записи сотрудника (только для администратора)."""
-        # ЭТАП 1: повторная проверка роли на случай, если кнопку
-        # каким-то образом нажали в обход блокировки.
-        if self.user_data.get("role") != "admin":
-            QMessageBox.warning(
-                self,
-                "Недостаточно прав",
-                "Создавать учётные записи сотрудников может только администратор.",
-            )
+        if not self.require_admin_action("Создание учётных записей сотрудников"):
             return
 
         from src.gui.register_window import RegisterWindow
@@ -429,6 +434,11 @@ class AdminDashboard(QWidget):
     @Slot()
     def on_toggle_user_status_clicked(self):
         """Слот блокировки / разблокировки выбранного пользователя"""
+        if not self.require_admin_action(
+            "Блокировка и активация пользователей"
+        ):
+            return
+
         row = self.users_table.currentRow()
         if row < 0:
             QMessageBox.warning(
@@ -485,6 +495,9 @@ class AdminDashboard(QWidget):
     @Slot()
     def on_delete_user_clicked(self):
         """Слот физического удаления выбранного пользователя"""
+        if not self.require_admin_action("Удаление пользователей"):
+            return
+
         row = self.users_table.currentRow()
         if row < 0:
             QMessageBox.warning(
@@ -773,7 +786,7 @@ class AdminDashboard(QWidget):
 
         try:
             # Получаем сводные данные: (id_результата, код_ученика, название_теста, балл, риск, дата)
-            results = self.db_service.get_test_results()
+            results = self.tests_service.get_test_results()
 
             for row_idx, row_data in enumerate(results):
                 # ✅ ИСПРАВЛЕНО: Теперь вставляем именно в results_table, а не в students_table
@@ -870,7 +883,7 @@ class AdminDashboard(QWidget):
             return
         self.tests_table.setRowCount(0)
         try:
-            for row_idx, row in enumerate(self.db_service.get_all_tests()):
+            for row_idx, row in enumerate(self.tests_service.get_all_tests()):
                 self.tests_table.insertRow(row_idx)
                 # row: (id, code, name, questions_count)
                 for c_idx, v in enumerate(row):
@@ -879,8 +892,7 @@ class AdminDashboard(QWidget):
             logger.error(f"Tests tab failed refresh: {e}")
 
     def on_import_test_structure(self):
-        """Загрузка полной структуры теста из Excel (два листа: Вопросы и Шкалы)"""
-        import pandas as pd  # ✨ ДОБАВИТЬ СЮДА (локальный импорт)
+        """Загрузка полной структуры теста из Excel."""
         from PySide6.QtWidgets import QFileDialog
 
         path, _ = QFileDialog.getOpenFileName(
@@ -890,48 +902,16 @@ class AdminDashboard(QWidget):
             return
 
         try:
-            # Читаем основные данные (из имени файла или первой строки)
-            t_name = path.split("/")[-1].replace(".xlsx", "")
-            t_code = t_name.upper()[:10]
-
-            # Читаем лист вопросов: [Текст, Ответ_Да, Ответ_Нет]
-            df_q = pd.read_excel(path, sheet_name=0)
-            questions = []
-            for i, row in df_q.iterrows():
-                # Формируем JSON весов ответов
-                opts = {"Да": row.get("Да", 1), "Нет": row.get("Нет", 0)}
-                questions.append(
-                    {
-                        "order": i + 1,
-                        "text": str(row.get("Текст", "???")),
-                        "options": json.dumps(opts, ensure_ascii=False),
-                    }
-                )
-
-            # Читаем лист шкал: [Название, Номера_Вопросов, Coef, Min, Max, Текст]
-            df_s = pd.read_excel(path, sheet_name=1)
-            scales = []
-            for _, row in df_s.iterrows():
-                scales.append(
-                    {
-                        "name": str(row["Название"]),
-                        "mapping": str(row["Номера_Вопросов"]),  # Напр: "1,12,14"
-                        "coef": float(row.get("Coef", 1.0)),
-                        "min": int(row.get("Min", 0)),
-                        "max": int(row.get("Max", 10)),
-                        "interpretation": str(row.get("Текст", "")),
-                    }
-                )
-
-            test_info = {
-                "code": t_code,
-                "name": t_name,
-                "desc": "Импортированная методика",
-            }
-            self.db_service.save_complex_test(test_info, questions, scales)
+            parsed = self.tests_service.parse_excel_methodology(path)
+            test_info = parsed["test_info"]
+            self.tests_service.save_complex_test(
+                test_info, parsed["questions"], parsed["scales"]
+            )
 
             QMessageBox.information(
-                self, "Успех", f"Методика '{t_name}' успешно импортирована!"
+                self,
+                "Успех",
+                f"Методика '{test_info['name']}' успешно импортирована!",
             )
             self.refresh_tests_table()
 
@@ -957,7 +937,7 @@ class AdminDashboard(QWidget):
 
         try:
             # 1. Запуск парсера в DatabaseService
-            test_data = self.db_service.parse_pdf_methodology(path)
+            test_data = self.tests_service.parse_pdf_methodology(path)
 
             if not test_data.get("questions"):
                 raise ValueError(
@@ -973,7 +953,7 @@ class AdminDashboard(QWidget):
             }
 
             # 3. Сохраняем в базу (структуру тестов мы писали ранее)
-            self.db_service.save_complex_test(
+            self.tests_service.save_complex_test(
                 test_info, test_data["questions"], test_data["scales"]
             )
 
@@ -1236,6 +1216,11 @@ class AdminDashboard(QWidget):
     @Slot()
     def on_create_backup_clicked(self):
         """Слот ручного запуска резервного копирования базы данных."""
+        if not self.require_admin_action(
+            "Создание резервной копии базы данных"
+        ):
+            return
+
         from datetime import datetime
         import os
 
@@ -1289,6 +1274,9 @@ class AdminDashboard(QWidget):
     @Slot()
     def on_open_backup_folder_clicked(self):
         """Слот открытия проводника в каталоге бэкапов."""
+        if not self.require_admin_action("Просмотр папки резервных копий"):
+            return
+
         import os
         import subprocess
 
@@ -1307,6 +1295,9 @@ class AdminDashboard(QWidget):
     @Slot()
     def on_export_audit_clicked(self):
         """Слот выгрузки журналов аудита 152-ФЗ в Excel."""
+        if not self.require_admin_action("Выгрузка журнала аудита"):
+            return
+
         from datetime import datetime
 
         cur_date = datetime.now().strftime("%Y-%m-%d")
@@ -1323,7 +1314,9 @@ class AdminDashboard(QWidget):
 
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            self.db_service.export_audit_logs_to_excel(file_path)
+            self.db_service.export_audit_logs_to_excel(
+                file_path, user_id=self.user_data.get("id")
+            )
             QApplication.restoreOverrideCursor()
             QMessageBox.information(
                 self,
@@ -1342,6 +1335,9 @@ class AdminDashboard(QWidget):
     @Slot()
     def on_open_app_log_clicked(self):
         """Слот открытия файла app.log в Блокноте."""
+        if not self.require_admin_action("Просмотр системного журнала"):
+            return
+
         import os
 
         log_path = os.path.join(os.getcwd(), "logs", "app.log")
@@ -1387,7 +1383,7 @@ class AdminDashboard(QWidget):
 
         try:
             # 1. Загрузка полных данных
-            report_data = self.db_service.get_detailed_report_data(session_uuid)
+            report_data = self.tests_service.get_detailed_report_data(session_uuid)
 
             if not report_data or report_data.get("student") is None:
                 QMessageBox.critical(
@@ -1434,7 +1430,7 @@ class AdminDashboard(QWidget):
 
                 # В. СОХРАНЯЕМ В БД (test_reports)
                 # Вызываем метод, который мы добавили в Шаге 1
-                self.db_service.archive_report_to_db(
+                self.tests_service.archive_report_to_db(
                     session_id=session_uuid,
                     file_path=file_path,
                     file_bytes=file_blob,  # Данные файла
@@ -2180,7 +2176,7 @@ class AdminDashboard(QWidget):
 
     # --- МЕТОДЫ ДЛЯ ТЕСТОВ (ДИАЛОГИ) ---
     def on_add_test_clicked(self):
-        diag = TestEditorDialog(self.db_service, self)
+        diag = TestEditorDialog(self.tests_service, self)
         if diag.exec() == QDialog.Accepted:
             self.refresh_tests_table()
 
@@ -2226,9 +2222,7 @@ class AdminDashboard(QWidget):
 
                 # 4. Цикл удаления в базе данных
                 for test_id in ids_to_remove:
-                    self.db_service.delete_test(
-                        test_id
-                    )  # Теперь метод точно существует!
+                    self.tests_service.delete_test(test_id)
 
                 # 5. Обновление интерфейса
                 self.refresh_tests_table()
@@ -2264,7 +2258,7 @@ class AdminDashboard(QWidget):
             # Запускаем диалог. Передача test_data переключает диалог в режим РЕДАКТИРОВАНИЯ
             # Он сам пойдет в БД и подтянет вопросы/шкалы по test_id
             dialog = TestEditorDialog(
-                self.db_service, self, test_data=(test_id, test_code, test_name)
+                self.tests_service, self, test_data=(test_id, test_code, test_name)
             )
 
             if dialog.exec() == QDialog.Accepted:
@@ -2281,7 +2275,9 @@ class AdminDashboard(QWidget):
         """Открывает центр уведомлений и актуализирует счетчик на кнопке."""
         # Вызов диалога из Шага 1
         dialog = NotificationDialog(
-            db_service=self.db_service, user_id=self.user_data["id"], parent=self
+            users_service=self.users_service,
+            user_id=self.user_data["id"],
+            parent=self,
         )
         dialog.exec()
         # После закрытия окна обновляем счетчик непрочитанных
@@ -2291,7 +2287,7 @@ class AdminDashboard(QWidget):
         """Проверяет базу и пишет количество новых сообщений на кнопке."""
         try:
             # Получаем только непрочитанные
-            unread = self.db_service.get_user_notifications(
+            unread = self.users_service.get_user_notifications(
                 self.user_data["id"], only_unread=True
             )
             count = len(unread)
@@ -2579,14 +2575,14 @@ class TestEditorDialog(QDialog):
     и настраивать формулы шкал с коэффициентами.
     """
 
-    def __init__(self, db_service, parent=None, test_data=None):
+    def __init__(self, tests_service, parent=None, test_data=None):
         """
         Инициализация интерфейса инженера тестов с адаптивным размером.
         """
         super().__init__(parent)
         from PySide6.QtWidgets import QTextEdit, QScrollArea, QFrame
 
-        self.db_service = db_service
+        self.tests_service = tests_service
         self.test_id = test_data[0] if test_data else None
 
         self.setWindowTitle("Инженер психологических методик (V7.2 Stable)")
@@ -3013,8 +3009,8 @@ class TestEditorDialog(QDialog):
             return
         self.setUpdatesEnabled(False)  # Отключаем мерцание при загрузке
         try:
-            # Получаем 3 объекта из DatabaseService
-            qs_db, sc_db, meta_db = self.db_service.get_test_full_structure(
+            # Получаем 3 объекта из сервиса методик
+            qs_db, sc_db, meta_db = self.tests_service.get_test_full_structure(
                 self.test_id
             )
 
@@ -3236,14 +3232,14 @@ class TestEditorDialog(QDialog):
             # --- 4. ВЗАИМОДЕЙСТВИЕ С БАЗОЙ ДАННЫХ (Транзакционный блок) ---
             test_config = {"test_mode": test_mode}
             if not self.test_id:
-                new_test_id = self.db_service.create_test_with_structure(
+                new_test_id = self.tests_service.create_test_with_structure(
                     t_code, t_name, t_desc, t_instr, test_config, q_pack, s_pack
                 )
                 self.test_id = new_test_id
                 logger.info(f"Создан новый тест. Получен UUID: {self.test_id}")
             else:
-                self.db_service.ensure_test_structure_editable(self.test_id)
-                self.db_service.save_test_structure(
+                self.tests_service.ensure_test_structure_editable(self.test_id)
+                self.tests_service.save_test_structure(
                     self.test_id,
                     q_pack,
                     s_pack,
@@ -3288,9 +3284,9 @@ class TestEditorDialog(QDialog):
 class NotificationDialog(QDialog):
     """Модальное окно центра уведомлений (Senior Style)"""
 
-    def __init__(self, db_service, user_id, parent=None):
+    def __init__(self, users_service: UsersService, user_id, parent=None):
         super().__init__(parent)
-        self.db_service = db_service
+        self.users_service = users_service
         self.user_id = user_id
 
         self.setWindowTitle("🔔 Центр уведомлений системы")
@@ -3331,7 +3327,7 @@ class NotificationDialog(QDialog):
 
         try:
             # Получаем данные: id[0], title[1], message[2], type[3], is_read[4], date[5]
-            notifications = self.db_service.get_user_notifications(self.user_id)
+            notifications = self.users_service.get_user_notifications(self.user_id)
 
             for i, row in enumerate(notifications):
                 n_id, n_title, n_message, n_type, is_read, n_date = row
@@ -3396,14 +3392,14 @@ class NotificationDialog(QDialog):
         row = self.table.currentRow()
         if row >= 0:
             notif_id = self.table.item(row, 2).data(Qt.UserRole)
-            self.db_service.mark_notification_read(notif_id)
+            self.users_service.mark_notification_read(notif_id)
             self.refresh_data()
 
     def on_delete(self):
         row = self.table.currentRow()
         if row >= 0:
             notif_id = self.table.item(row, 2).data(Qt.UserRole)
-            self.db_service.delete_notification(notif_id)
+            self.users_service.delete_notification(notif_id)
             self.refresh_data()
 
 

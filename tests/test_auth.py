@@ -4,6 +4,9 @@
 Тесты аутентификации
 """
 
+import json
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 
@@ -160,12 +163,150 @@ class TestAuth:
         inserted_password = database.inserted_values[2]
         assert inserted_password != "Password123"
         assert service.verify_password("Password123", inserted_password)
+        assert database.audit_values[:3] == (
+            None,
+            "CREATE_USER",
+            "new-user-id",
+        )
+        assert json.loads(database.audit_values[3]) == {
+            "login": "new_staff",
+            "role": "psychologist",
+            "first_run": False,
+        }
+
+    def test_authenticate_user_resets_failures_and_audits_success(self):
+        from src.services.auth_service import AuthService
+
+        user_row = (
+            "00000000-0000-0000-0000-000000000201",
+            "student",
+            "student@example.test",
+            "hashed-password",
+            "student",
+            "student-id",
+            "school-id",
+            True,
+            True,
+            3,
+            None,
+        )
+        database = LoginDatabase(user_row)
+        service = AuthService(database)
+        service.verify_password = lambda _password, _hashed: True
+
+        result = service.authenticate_user("student", "correct-password")
+
+        assert result == {
+            "id": user_row[0],
+            "login": "student",
+            "email": "student@example.test",
+            "role": "student",
+            "student_id": "student-id",
+            "school_id": "school-id",
+            "is_verified": True,
+        }
+        assert "failed_login_attempts = 0" in database.cursor.calls[1][0]
+        assert database.cursor.calls[1][1] == (user_row[0],)
+        audit_params = database.cursor.calls[2][1]
+        assert audit_params[:3] == (user_row[0], "LOGIN_SUCCESS", user_row[0])
+        assert json.loads(audit_params[3]) == {
+            "login": "student",
+            "role": "student",
+        }
+
+    def test_authenticate_user_locks_after_maximum_failed_attempts(self):
+        from src.services.auth_service import AuthService
+
+        user_row = (
+            "00000000-0000-0000-0000-000000000202",
+            "student",
+            None,
+            "hashed-password",
+            "student",
+            "student-id",
+            None,
+            True,
+            True,
+            4,
+            None,
+        )
+        database = LoginDatabase(user_row)
+        service = AuthService(database)
+        service.verify_password = lambda _password, _hashed: False
+
+        assert service.authenticate_user("student", "wrong-password") is None
+
+        update_params = database.cursor.calls[1][1]
+        assert update_params[0] == AuthService.MAX_FAILED_LOGIN_ATTEMPTS
+        assert update_params[1] > datetime.now(timezone.utc)
+        assert update_params[2] == user_row[0]
+        audit_params = database.cursor.calls[2][1]
+        assert audit_params[1] == "ACCOUNT_LOCKED"
+        assert json.loads(audit_params[3])["failed_attempts"] == 5
+
+    def test_authenticate_user_rejects_an_active_lockout(self):
+        from src.services.auth_service import AuthService
+
+        user_row = (
+            "00000000-0000-0000-0000-000000000203",
+            "student",
+            None,
+            "hashed-password",
+            "student",
+            "student-id",
+            None,
+            True,
+            True,
+            5,
+            datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        database = LoginDatabase(user_row)
+        service = AuthService(database)
+        service.verify_password = lambda *_args: pytest.fail(
+            "Password must not be checked during an active lockout."
+        )
+
+        assert service.authenticate_user("student", "any-password") is None
+        assert len(database.cursor.calls) == 2
+        assert database.cursor.calls[1][1][1] == "LOGIN_BLOCKED"
+
+    @pytest.mark.parametrize(
+        ("is_active", "is_verified", "reason"),
+        [(False, True, "inactive"), (True, False, "unverified")],
+    )
+    def test_authenticate_user_rejects_unavailable_accounts(
+        self, is_active, is_verified, reason
+    ):
+        from src.services.auth_service import AuthService
+
+        user_row = (
+            "00000000-0000-0000-0000-000000000204",
+            "student",
+            None,
+            "hashed-password",
+            "student",
+            "student-id",
+            None,
+            is_active,
+            is_verified,
+            0,
+            None,
+        )
+        database = LoginDatabase(user_row)
+        service = AuthService(database)
+        service.verify_password = lambda *_args: pytest.fail(
+            "Password must not be checked for unavailable accounts."
+        )
+
+        assert service.authenticate_user("student", "any-password") is None
+        assert json.loads(database.cursor.calls[1][1][3])["reason"] == reason
 
 
 class RegistrationDatabase:
     def __init__(self, has_admin):
         self.has_admin = has_admin
         self.inserted_values = None
+        self.audit_values = None
 
     def get_cursor(self):
         return RegistrationCursor(self)
@@ -191,6 +332,34 @@ class RegistrationCursor:
         elif normalized_query.startswith("INSERT INTO psychology.users"):
             self.database.inserted_values = params
             self.result = ("new-user-id",)
+        elif normalized_query.startswith("INSERT INTO psychology.audit_logs"):
+            self.database.audit_values = params
 
     def fetchone(self):
         return self.result
+
+
+class LoginCursor:
+    def __init__(self, user_row):
+        self.user_row = user_row
+        self.calls = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, query, params=None):
+        self.calls.append((" ".join(query.split()), params))
+
+    def fetchone(self):
+        return self.user_row
+
+
+class LoginDatabase:
+    def __init__(self, user_row):
+        self.cursor = LoginCursor(user_row)
+
+    def get_cursor(self):
+        return self.cursor

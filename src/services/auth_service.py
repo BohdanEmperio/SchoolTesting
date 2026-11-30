@@ -14,8 +14,10 @@ School Psychology Testing App - Authentication Service
 ============================================================
 """
 
+import json
 import logging
 import re
+import traceback
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
@@ -40,6 +42,10 @@ class RegistrationError(Exception):
 
 class AuthService:
     """Сервис управления сеансами и безопасностью доступа."""
+
+    # Новые правила блокировки и аудита входа: 30.11.2026.
+    MAX_FAILED_LOGIN_ATTEMPTS = 5
+    LOCKOUT_MINUTES = 15
 
     def __init__(self, db_service: DatabaseService):
         """Инициализация через Dependency Injection."""
@@ -91,28 +97,52 @@ class AuthService:
             return None
 
     # ------------------------------------------------------------------
-    # Вход (без изменений)
+    # Вход, блокировка и аудит
     # ------------------------------------------------------------------
+
+    # Добавлено 30.11.2026: запись попыток входа в журнал аудита.
+    @staticmethod
+    def _record_auth_audit(
+        cursor,
+        action: str,
+        user_id: Optional[str],
+        record_id: Optional[str],
+        details: Dict[str, Any],
+    ) -> None:
+        cursor.execute(
+            """
+            INSERT INTO psychology.audit_logs (
+                user_id, action, table_name, record_id, new_values
+            )
+            VALUES (%s::uuid, %s, 'users', %s::uuid, %s::jsonb);
+            """,
+            (
+                user_id,
+                action,
+                record_id,
+                json.dumps(details, ensure_ascii=False),
+            ),
+        )
 
     def authenticate_user(self, login: str, password: str) -> Optional[Dict[str, Any]]:
         """
-        Проверка пользователя в БД и сбор метаданных.
-        ✅ Возвращает student_id для правильной загрузки личного кабинета ученика.
+        Проверяет учётную запись, ограничения входа и пишет события в аудит.
         """
         try:
             with self.db.get_cursor() as cursor:
-                # ВАЖНО: Четкий порядок колонок исключает ошибки индексов
                 query = """
                     SELECT
-                        id,             -- [0] UUID пользователя
-                        login,          -- [1] Логин (Код для ученика)
-                        email,          -- [2]
-                        password_hash,  -- [3]
-                        role,           -- [4] admin/psychologist/student
-                        student_id,     -- [5] ✅ Критично для кабинета ученика
-                        school_id,      -- [6]
-                        is_active,      -- [7]
-                        is_verified     -- [8]
+                        id,                     -- [0] UUID пользователя
+                        login,                  -- [1] Логин
+                        email,                  -- [2]
+                        password_hash,          -- [3]
+                        role,                   -- [4]
+                        student_id,             -- [5]
+                        school_id,              -- [6]
+                        is_active,              -- [7]
+                        is_verified,            -- [8]
+                        failed_login_attempts,  -- [9]
+                        locked_until            -- [10]
                     FROM psychology.users
                     WHERE login = %s
                 """
@@ -121,34 +151,137 @@ class AuthService:
 
                 if not user_row:
                     logger.warning(f"Auth: Попытка входа с несуществующим логином: {login}")
+                    self._record_auth_audit(
+                        cursor,
+                        "LOGIN_FAILED",
+                        None,
+                        None,
+                        {"login": login, "reason": "user_not_found"},
+                    )
                     return None
 
-                # 1. Проверка пароля (используем хеш из базы)
+                user_id = str(user_row[0])
+                is_active = bool(user_row[7])
+                is_verified = bool(user_row[8])
+                failed_attempts = int(user_row[9] or 0)
+                locked_until = user_row[10]
+
+                if not is_active:
+                    logger.warning(f"Auth: Попытка входа в заблокированный аккаунт: {login}")
+                    self._record_auth_audit(
+                        cursor,
+                        "LOGIN_FAILED",
+                        user_id,
+                        user_id,
+                        {"login": login, "reason": "inactive"},
+                    )
+                    return None
+
+                if not is_verified:
+                    logger.warning(f"Auth: Попытка входа в неподтверждённый аккаунт: {login}")
+                    self._record_auth_audit(
+                        cursor,
+                        "LOGIN_FAILED",
+                        user_id,
+                        user_id,
+                        {"login": login, "reason": "unverified"},
+                    )
+                    return None
+
+                now = datetime.now(timezone.utc)
+                if locked_until is not None and locked_until.tzinfo is None:
+                    locked_until = locked_until.replace(tzinfo=timezone.utc)
+
+                if locked_until is not None and locked_until > now:
+                    logger.warning(f"Auth: Вход отклонён (временная блокировка): {login}")
+                    self._record_auth_audit(
+                        cursor,
+                        "LOGIN_BLOCKED",
+                        user_id,
+                        user_id,
+                        {
+                            "login": login,
+                            "reason": "locked_out",
+                            "locked_until": locked_until.isoformat(),
+                        },
+                    )
+                    return None
+
                 if not self.verify_password(password, user_row[3]):
                     logger.warning(f"Auth: Неверный пароль для пользователя {login}")
+                    base_attempts = (
+                        0
+                        if locked_until is not None and locked_until <= now
+                        else failed_attempts
+                    )
+                    new_attempts = base_attempts + 1
+                    new_locked_until = (
+                        now + timedelta(minutes=self.LOCKOUT_MINUTES)
+                        if new_attempts >= self.MAX_FAILED_LOGIN_ATTEMPTS
+                        else None
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE psychology.users
+                        SET failed_login_attempts = %s,
+                            locked_until = %s
+                        WHERE id = %s::uuid;
+                        """,
+                        (new_attempts, new_locked_until, user_id),
+                    )
+                    details: Dict[str, Any] = {
+                        "login": login,
+                        "reason": "invalid_password",
+                        "failed_attempts": new_attempts,
+                    }
+                    if new_locked_until is not None:
+                        details["locked_until"] = new_locked_until.isoformat()
+                    self._record_auth_audit(
+                        cursor,
+                        (
+                            "ACCOUNT_LOCKED"
+                            if new_locked_until is not None
+                            else "LOGIN_FAILED"
+                        ),
+                        user_id,
+                        user_id,
+                        details,
+                    )
                     return None
 
-                # 2. Проверка состояния аккаунта (is_active)
-                if not user_row[7]:
-                    logger.warning(f"Auth: Попытка входа в заблокированный аккаунт: {login}")
-                    return None
+                cursor.execute(
+                    """
+                    UPDATE psychology.users
+                    SET failed_login_attempts = 0,
+                        locked_until = NULL,
+                        last_login = CURRENT_TIMESTAMP
+                    WHERE id = %s::uuid;
+                    """,
+                    (user_id,),
+                )
+                self._record_auth_audit(
+                    cursor,
+                    "LOGIN_SUCCESS",
+                    user_id,
+                    user_id,
+                    {"login": login, "role": user_row[4]},
+                )
 
-                logger.info(f"✅ Успешная аутентификация: {login} (роль: {user_row[4]})")
-
-                # Формируем итоговый словарь для GUI
+                logger.info(
+                    f"✅ Успешная аутентификация: {login} (роль: {user_row[4]})"
+                )
                 return {
-                    'id': str(user_row[0]),
-                    'login': user_row[1],
-                    'email': user_row[2],
-                    'role': user_row[4],
-                    'student_id': str(user_row[5]) if user_row[5] else None,  # ID из базы учеников
-                    'school_id': str(user_row[6]) if user_row[6] else None,
-                    'is_verified': user_row[8]
+                    "id": user_id,
+                    "login": user_row[1],
+                    "email": user_row[2],
+                    "role": user_row[4],
+                    "student_id": str(user_row[5]) if user_row[5] else None,
+                    "school_id": str(user_row[6]) if user_row[6] else None,
+                    "is_verified": user_row[8],
                 }
 
         except Exception as e:
             logger.error(f"Auth: Системная ошибка службы аутентификации: {e}")
-            import traceback
             traceback.print_exc()
             return None
 
@@ -307,6 +440,13 @@ class AuthService:
                 ),
             )
             new_id = str(cursor.fetchone()[0])
+            self._record_auth_audit(
+                cursor,
+                "CREATE_USER",
+                (created_by or {}).get("id"),
+                new_id,
+                {"login": login, "role": role, "first_run": not admin_exists},
+            )
 
         # Сюда попадаем только после успешного COMMIT (выход из with без ошибки).
         logger.info(

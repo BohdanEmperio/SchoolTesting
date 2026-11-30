@@ -24,6 +24,20 @@
 - Не меняйте схему без проверки совместимости с текущими сервисами.
 - При добавлении новых таблиц обязательно сверяйте их с GUI и сервисами.
 
+## Блокировка повторных попыток входа
+
+`AuthService.authenticate_user()` использует `users.failed_login_attempts`,
+`users.locked_until` и `users.last_login`. Для установки этих колонок примените
+вручную `database/migrations/008_auth_login_lockout.sql` сначала к тестовой БД и
+проверьте успешный вход, неверный пароль и временную блокировку.
+
+```powershell
+& "C:\Program Files\PostgreSQL\18\bin\psql.exe" `
+  -X -h localhost -p 5432 -U postgres -d Testdb `
+  -W -v ON_ERROR_STOP=1 `
+  -f "C:\полный\путь\к\проекту\database\migrations\008_auth_login_lockout.sql"
+```
+
 ## Методики с вариантами и рисунками
 
 Режим методики хранится в `psychological_tests.config.test_mode`: старые записи без
