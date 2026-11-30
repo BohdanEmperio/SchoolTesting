@@ -40,6 +40,10 @@ class RegistrationError(Exception):
     """Ошибка регистрации с понятным пользователю текстом (показывается в окне)."""
 
 
+class PasswordChangeError(Exception):
+    """Ошибка смены собственного пароля с понятным текстом для интерфейса."""
+
+
 class AuthService:
     """Сервис управления сеансами и безопасностью доступа."""
 
@@ -123,6 +127,66 @@ class AuthService:
                 json.dumps(details, ensure_ascii=False),
             ),
         )
+
+    # Добавлено 30.11.2026: безопасная смена собственного пароля.
+    def change_own_password(
+        self,
+        user_id: str,
+        old_password: str,
+        new_password: str,
+        confirm_password: str,
+    ) -> None:
+        """Проверяет текущий пароль и обновляет пароль пользователя с записью в аудит."""
+        if not old_password or not new_password or not new_password.strip():
+            raise PasswordChangeError("Заполните все обязательные поля.")
+        if len(new_password) < 8 or len(new_password.encode("utf-8")) > 72:
+            raise PasswordChangeError(
+                "Новый пароль должен содержать не менее 8 символов и не более 72 байт в UTF-8."
+            )
+        if new_password != confirm_password:
+            raise PasswordChangeError("Новый пароль и подтверждение не совпадают.")
+
+        target_id = str(user_id)
+        failure_message = None
+        with self.db.get_cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT password_hash
+                FROM psychology.users
+                WHERE id = %s::uuid AND is_active = TRUE;
+                """,
+                (target_id,),
+            )
+            row = cursor.fetchone()
+            if not row or not self.verify_password(old_password, row[0]):
+                self._record_auth_audit(
+                    cursor,
+                    "CHANGE_PASSWORD_FAILED",
+                    target_id if row else None,
+                    target_id,
+                    {"reason": "invalid_old_password"},
+                )
+                failure_message = "Текущий (старый) пароль введён неверно."
+            else:
+                new_hash = self.get_password_hash(new_password)
+                cursor.execute(
+                    """
+                    UPDATE psychology.users
+                    SET password_hash = %s, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s::uuid;
+                    """,
+                    (new_hash, target_id),
+                )
+                self._record_auth_audit(
+                    cursor,
+                    "CHANGE_PASSWORD",
+                    target_id,
+                    target_id,
+                    {"self_service": True},
+                )
+
+        if failure_message:
+            raise PasswordChangeError(failure_message)
 
     def authenticate_user(self, login: str, password: str) -> Optional[Dict[str, Any]]:
         """

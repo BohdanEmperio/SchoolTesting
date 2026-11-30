@@ -10,11 +10,8 @@ School Psychology Testing App - Admin Dashboard V5.1
 ============================================================
 """
 
-import json  # Нужно добавить в импорты в начале файла!
 import logging
-import math
 import random
-import re
 import string
 import traceback
 import uuid
@@ -25,9 +22,7 @@ from PySide6.QtCore import Qt, Slot
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
-    QDateEdit,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -37,7 +32,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QCheckBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -46,11 +40,15 @@ from PySide6.QtWidgets import (
 )
 
 from src.gui.styles.live_reload import load_stylesheet
-from src.gui.admin.question_editor_dialog import QuestionEditorDialog
+from src.gui.admin.archived_reports_dialog import ArchivedReportsDialog
+from src.gui.admin.notification_dialog import NotificationDialog
+from src.gui.admin.test_editor_dialog import TestEditorDialog
 from src.services.classes_service import ClassesService
 from src.services.students_service import StudentsService
 from src.services.users_service import UsersService
 from src.services.tests_service import TestsService
+from src.gui.widgets.change_password_dialog import ChangePasswordDialog
+from src.gui.widgets.student_dialog import StudentDialog
 
 # Настройка логирования для отладки
 logger = logging.getLogger(__name__)
@@ -189,14 +187,14 @@ class AdminDashboard(QWidget):
             self.tabs.addTab(self.create_schools_tab(), "🏫 Школа")
             self.tabs.addTab(self.create_settings_tab(), "⚙️ Опции")
         else:
-            # Кабинет психолога ограничен рабочими разделами:
-            # классы, ученики, результаты тестирования и методики.
+            # Психолог видит сведения о школе в режиме чтения.
             self.tabs.addTab(self.create_classes_tab(), "📚 Классы")
             self.students_tab_index = self.tabs.addTab(
                 self.create_students_tab(), "🎓 Ученики"
             )
             self.tabs.addTab(self.create_results_tab(), "🏆 Результаты")
             self.tabs.addTab(self.create_tests_tab(), "📝 Тесты")
+            self.tabs.addTab(self.create_schools_tab(), "🏫 Школа")
 
         layout.addWidget(self.tabs)
         self.setLayout(layout)
@@ -763,9 +761,14 @@ class AdminDashboard(QWidget):
         self.btn_export_doc.setCursor(Qt.PointingHandCursor)
         self.btn_export_doc.clicked.connect(self.on_export_report_clicked)
 
+        self.btn_archived_reports = QPushButton("🗂 Архив отчётов")
+        self.btn_archived_reports.setMinimumHeight(45)
+        self.btn_archived_reports.clicked.connect(self.on_open_archived_reports_clicked)
+
         # Добавляем кнопки в горизонтальный ряд
         action_layout.addWidget(refresh_results_btn)
         action_layout.addWidget(self.btn_export_doc)
+        action_layout.addWidget(self.btn_archived_reports)
         action_layout.addStretch()  # Прижимаем кнопки к левому краю
 
         # Добавляем ряд кнопок в основной вертикальный макет страницы
@@ -999,17 +1002,87 @@ class AdminDashboard(QWidget):
         f_lay = QFormLayout(box)
         f_lay.setSpacing(15)
 
-        lbl_nm = QLabel("МБОУ СОШ №18")
-        lbl_adr = QLabel("Иркутская область, г. Братск")
-        lbl_ph = QLabel("+7 (3953) 00-00-00")
+        self.school_id = self.user_data.get("school_id")
+        self.school_name_input = QLineEdit()
+        self.school_address_input = QLineEdit()
+        self.school_phone_input = QLineEdit()
+        self.school_email_input = QLineEdit()
+        self.school_director_input = QLineEdit()
 
-        f_lay.addRow("🏫 Учреждение:", lbl_nm)
-        f_lay.addRow("📍 Адрес фактический:", lbl_adr)
-        f_lay.addRow("📞 Контактный номер:", lbl_ph)
+        f_lay.addRow("🏫 Учреждение:", self.school_name_input)
+        f_lay.addRow("📍 Адрес фактический:", self.school_address_input)
+        f_lay.addRow("📞 Контактный номер:", self.school_phone_input)
+        f_lay.addRow("✉️ Электронная почта:", self.school_email_input)
+        f_lay.addRow("👤 Директор:", self.school_director_input)
 
         layout.addWidget(box)
+        buttons = QHBoxLayout()
+        self.btn_save_school = QPushButton("💾 Сохранить сведения")
+        self.btn_save_school.clicked.connect(self.on_save_school_clicked)
+        self.btn_refresh_school = QPushButton("🔄 Обновить")
+        self.btn_refresh_school.clicked.connect(self.refresh_school_info)
+        buttons.addWidget(self.btn_save_school)
+        buttons.addWidget(self.btn_refresh_school)
+        buttons.addStretch()
+        layout.addLayout(buttons)
         layout.addStretch()
+
+        if not self.is_admin:
+            for field in (
+                self.school_name_input,
+                self.school_address_input,
+                self.school_phone_input,
+                self.school_email_input,
+                self.school_director_input,
+            ):
+                field.setReadOnly(True)
+            self.btn_save_school.hide()
+
+        self.refresh_school_info()
         return page
+
+    def refresh_school_info(self):
+        """Загружает сведения о школе в форму."""
+        try:
+            school = self.users_service.get_school_info(self.school_id)
+        except Exception:
+            logger.exception("Не удалось загрузить сведения о школе.")
+            return
+
+        if not school:
+            logger.warning("Сведения о школе не найдены.")
+            return
+
+        self.school_id = school.get("id") or self.school_id
+        self.school_name_input.setText(str(school.get("school_name") or ""))
+        self.school_address_input.setText(str(school.get("address") or ""))
+        self.school_phone_input.setText(str(school.get("phone") or ""))
+        self.school_email_input.setText(str(school.get("email") or ""))
+        self.school_director_input.setText(str(school.get("director_name") or ""))
+
+    @Slot()
+    def on_save_school_clicked(self):
+        if not self.require_admin_action("Изменение сведений о школе"):
+            return
+
+        try:
+            self.users_service.update_school_info(
+                self.school_id,
+                self.school_name_input.text(),
+                self.school_address_input.text(),
+                self.school_phone_input.text(),
+                self.school_email_input.text(),
+                self.school_director_input.text(),
+            )
+            QMessageBox.information(
+                self, "Сведения о школе", "Изменения успешно сохранены."
+            )
+            self.refresh_school_info()
+        except Exception as error:
+            logger.exception("Не удалось сохранить сведения о школе.")
+            QMessageBox.critical(
+                self, "Ошибка", f"Не удалось сохранить сведения о школе:\n{error}"
+            )
 
     # ============================================================
     # ⚙️ ВКЛАДКА 7: НАСТРОЙКИ, БЭКАПЫ И АУДИТ 152-ФЗ (V13.0)
@@ -1129,7 +1202,7 @@ class AdminDashboard(QWidget):
         )
         self.btn_view_logs.clicked.connect(self.on_open_app_log_clicked)
 
-        self.btn_change_pwd = QPushButton("🔑 Сменить пароль администратора")
+        self.btn_change_pwd = QPushButton("🔑 Сменить пароль")
         self.btn_change_pwd.setMinimumHeight(45)
         self.btn_change_pwd.setCursor(Qt.PointingHandCursor)
         self.btn_change_pwd.setStyleSheet(
@@ -1368,6 +1441,11 @@ class AdminDashboard(QWidget):
         dialog.exec()
 
     @Slot()
+    def on_open_archived_reports_clicked(self):
+        dialog = ArchivedReportsDialog(self.tests_service, self)
+        dialog.exec()
+
+    @Slot()
     def on_export_report_clicked(self):
         """🚀 Профессиональное формирование Word-отчета и сохранение в БД (Senior V10.5)"""
         # Проверка выбора
@@ -1473,6 +1551,8 @@ class AdminDashboard(QWidget):
             self.refresh_users_table()
             self.refresh_tests_table()
             self.refresh_results_table()
+            if hasattr(self, "school_name_input"):
+                self.refresh_school_info()
             self.update_notif_counter()  # ✨ Добавь эту строчку
             QApplication.processEvents()
             logger.info("Manual synchronization triggered by user.")
@@ -2308,1210 +2388,3 @@ class AdminDashboard(QWidget):
             self.notif_btn.setStyleSheet(
                 "background-color: #3F51B5; color: white; font-weight: bold;"
             )
-
-
-# ============================================================
-
-
-# ==========================================================================
-# 🏠 ДИАЛОГОВОЕ ОКНО: КАРТОЧКА УЧАЩЕГОСЯ (Senior V11.0)
-# ==========================================================================
-
-
-class StudentDialog(QDialog):
-    """
-    Класс реализации модального окна для управления данными учащихся.
-    Поддерживает режимы:
-    1. Регистрация нового (с автогенерацией UUID-кода).
-    2. Редактирование существующего (с подгрузкой данных из БД).
-    """
-
-    def __init__(
-        self,
-        students_service: StudentsService,
-        classes_service: ClassesService,
-        parent=None,
-        student_data=None,
-    ):
-        """
-        Инициализация диалога.
-        :param students_service: Сервис учеников с ролью текущего пользователя.
-        :param classes_service: Сервис классов с ролью текущего пользователя.
-        :param student_data: dict, если передан — окно открывается в режиме правки.
-        """
-        super().__init__(parent)
-
-        # Ленивый импорт библиотек внутри метода (ускоряет старт приложения)
-        import uuid
-        from datetime import datetime
-
-        from PySide6.QtCore import QDate  # Нужно для работы с календарем
-
-        self.students_service = students_service
-        self.classes_service = classes_service
-        self.setWindowTitle("Личная карта учащегося (Служебный доступ)")
-        self.setMinimumWidth(550)  # Сделали чуть шире для новых полей
-
-        # Основной вертикальный макет
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(20, 20, 20, 20)
-        main_layout.setSpacing(10)
-
-        # Создаем контейнер формы для аккуратного выравнивания "Название: Поле"
-        self.form_container = QWidget()
-        self.form = QFormLayout(self.form_container)
-        self.form.setLabelAlignment(Qt.AlignRight)
-        self.form.setSpacing(12)
-
-        # --- 🏗️ ИНИЦИАЛИЗАЦИЯ ПОЛЕЙ ВВОДА ---
-
-        # Идентификатор ( student_code )
-        self.in_cd = QLineEdit()
-        self.in_cd.setToolTip("Уникальный код генерируется системой автоматически")
-
-        # Личные данные (ФИО)
-        self.in_ln = QLineEdit()  # Фамилия (last_name)
-        self.in_fn = QLineEdit()  # Имя (first_name)
-        self.in_mn = QLineEdit()  # Отчество (middle_name)
-
-        # Демографические данные (Синхронизация с 12-ю колонками БД)
-        self.in_bdate = QDateEdit()  # birth_date
-        self.in_bdate.setCalendarPopup(True)  # Включаем всплывающий календарь
-        self.in_bdate.setDate(
-            QDate.currentDate().addYears(-10)
-        )  # Дефолт - ребенок 10 лет
-        self.in_bdate.setDisplayFormat("dd.MM.yyyy")
-
-        self.in_gender = QComboBox()  # gender
-        self.in_gender.addItems(["Мужской", "Женский", "Не указан"])
-
-        # ✨ Чекбокс согласия по 152-ФЗ
-        self.in_consent = QCheckBox("Согласие родителей получено (152-ФЗ)")
-        self.in_consent.setStyleSheet(
-            "font-weight: bold; color: #2e7d32; margin-top: 5px;"
-        )
-
-        self.create_account_check = QCheckBox(
-            "Сразу создать ученику учётную запись для входа"
-        )
-        self.create_account_check.setChecked(True)
-        self.login_input = QLineEdit()
-        self.login_input.setPlaceholderText("Логин латиницей, цифры и _")
-        self.password_input = QLineEdit()
-        self.password_input.setPlaceholderText("Не менее 8 символов")
-        self.password_input.setEchoMode(QLineEdit.Password)
-        self.confirm_password_input = QLineEdit()
-        self.confirm_password_input.setPlaceholderText("Повторите пароль")
-        self.confirm_password_input.setEchoMode(QLineEdit.Password)
-
-        self.account_fields = QWidget()
-        account_form = QFormLayout(self.account_fields)
-        account_form.setContentsMargins(0, 0, 0, 0)
-        account_form.addRow("Логин:", self.login_input)
-        account_form.addRow("Пароль:", self.password_input)
-        account_form.addRow("Повтор пароля:", self.confirm_password_input)
-        self.create_account_check.toggled.connect(self.account_fields.setVisible)
-
-        # Групповая принадлежность ( class_id )
-        self.cb_cl = QComboBox()
-        self.cb_cl.setMinimumHeight(35)
-
-        # --- 📊 ПОДГРУЗКА РЕАЛЬНЫХ КЛАССОВ ИЗ БД ---
-        try:
-            cl_list = self.classes_service.get_all_classes()
-            for cid, name, _, _ in cl_list:
-                self.cb_cl.addItem(f"Группа {name}", cid)
-        except Exception as e:
-            logger.error(f"UI Error: Не удалось заполнить список классов: {e}")
-
-        # --- 📋 ДОБАВЛЕНИЕ СТРОК В ТАБЛИЦУ ФОРМЫ ---
-        self.form.addRow("🆔 Системный код:", self.in_cd)
-        self.form.addRow("👤 Фамилия:", self.in_ln)
-        self.form.addRow("👤 Имя:", self.in_fn)
-        self.form.addRow("👤 Отчество (если есть):", self.in_mn)
-        self.form.addRow("📅 Дата рождения:", self.in_bdate)
-        self.form.addRow("⚥ Пол ученика:", self.in_gender)
-        self.form.addRow("📚 Класс назначения:", self.cb_cl)
-        self.form.addRow("📋 Согласие 152-ФЗ:", self.in_consent)
-        self.form.addRow("🔐 Доступ в приложение:", self.create_account_check)
-        self.form.addRow(self.account_fields)
-        form_scroll = QScrollArea()
-        form_scroll.setWidgetResizable(True)
-        form_scroll.setFrameShape(QScrollArea.NoFrame)
-        form_scroll.setWidget(self.form_container)
-        main_layout.addWidget(form_scroll)
-
-        # СТАНДАРТНЫЙ БЛОК КНОПОК (Ok / Cancel)
-        btns_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        btns_box.accepted.connect(self.do_validate)  # Сначала проверяем данные
-        btns_box.rejected.connect(self.reject)
-        main_layout.addWidget(btns_box)
-
-        # ============================================================
-        # 🔑 ЛОГИКА ОПРЕДЕЛЕНИЯ РЕЖИМА (ПРАВКА VS СОЗДАНИЕ)
-        # ============================================================
-        if student_data:
-            self.create_account_check.setChecked(False)
-            self.create_account_check.setEnabled(False)
-            # РЕЖИМ ПРАВКИ: Подставляем данные из словаря таблицы админа
-            self.in_cd.setText(student_data.get("code", ""))
-            self.in_cd.setReadOnly(True)  # Запрещаем менять код существующему ученику
-            self.in_ln.setText(student_data.get("last_name", ""))
-            self.in_fn.setText(student_data.get("first_name", ""))
-            self.in_mn.setText(student_data.get("middle_name", ""))
-
-            # Обработка пола
-            current_g = student_data.get("gender") or "Не указан"
-            if current_g == "---":
-                current_g = "Не указан"
-            idx_g = self.in_gender.findText(current_g)
-            if idx_g < 0:
-                idx_g = self.in_gender.findText("Не указан")
-            if idx_g >= 0:
-                self.in_gender.setCurrentIndex(idx_g)
-
-            # Обработка даты рождения (поддержка ISO и отображаемого формата)
-            db_date_raw = student_data.get("birth_date")
-            if db_date_raw and str(db_date_raw).strip() not in ("", "---"):
-                date_str = str(db_date_raw).strip()
-                parsed_date = QDate.fromString(date_str, "yyyy-MM-dd")
-                if not parsed_date.isValid():
-                    parsed_date = QDate.fromString(date_str, "dd.MM.yyyy")
-                if parsed_date.isValid():
-                    self.in_bdate.setDate(parsed_date)
-
-            # Установка корректного класса в списке
-            target_class = f"Группа {student_data.get('class_name', '')}"
-            idx_c = self.cb_cl.findText(target_class)
-            if idx_c >= 0:
-                self.cb_cl.setCurrentIndex(idx_c)
-
-            # Подгружаем статус согласия из БД:
-            sid = student_data.get("id")
-            if sid:
-                self.in_consent.setChecked(
-                    self.students_service.get_student_consent(sid)
-                )
-        else:
-            # РЕЖИМ СОЗДАНИЯ: Генерируем уникальный маркер ГГГГ-ID
-            cur_year = datetime.now().year
-            rand_suffix = uuid.uuid4().hex[:6].upper()  # 6 случайных символов
-            self.in_cd.setText(f"{cur_year}-{rand_suffix}")
-            self.login_input.setText(self.in_cd.text().replace("-", "_"))
-
-            # Блокируем код от случайных правок пользователем
-            self.in_cd.setReadOnly(True)
-            self.in_cd.setStyleSheet("background-color: #f2f2f2; color: #555;")
-
-    def do_validate(self):
-        """Метод проверки полноты данных перед закрытием диалога."""
-        if not self.in_fn.text().strip() or not self.in_ln.text().strip():
-            QMessageBox.warning(
-                self,
-                "Внимание",
-                "Не заполнены ФИО ученика. Пожалуйста, введите фамилию и имя!",
-            )
-            return
-        if self.cb_cl.currentData() is None:
-            QMessageBox.warning(self, "Класс", "Выберите класс ученика.")
-            return
-        if self.create_account_check.isChecked():
-            login = self.login_input.text().strip()
-            password = self.password_input.text()
-            confirm_password = self.confirm_password_input.text()
-            if not re.fullmatch(r"[A-Za-z0-9_]{3,30}", login):
-                QMessageBox.warning(
-                    self,
-                    "Логин",
-                    "Логин должен содержать от 3 до 30 символов: латинские буквы, цифры или _.",
-                )
-                return
-            if len(password) < 8 or len(password.encode("utf-8")) > 72:
-                QMessageBox.warning(
-                    self,
-                    "Пароль",
-                    "Пароль должен содержать не менее 8 символов и не более 72 байт в UTF-8.",
-                )
-                return
-            if password != confirm_password:
-                QMessageBox.warning(self, "Пароль", "Введённые пароли не совпадают.")
-                return
-        self.accept()
-
-    def get_data(self) -> dict:
-        """
-        Упаковывает все введенные данные в словарь для метода add/update_student.
-        :return: Словарь параметров, готовый для DatabaseService.
-        """
-        return {
-            "code": self.in_cd.text().strip(),
-            "first_name": self.in_fn.text().strip(),
-            "last_name": self.in_ln.text().strip(),
-            "middle_name": self.in_mn.text().strip(),
-            "birth_date": self.in_bdate.date().toString(
-                "yyyy-MM-dd"
-            ),  # Преобразование даты
-            "gender": self.in_gender.currentText(),  # Пол ученика
-            "class_id": self.cb_cl.currentData(),  # Берем UUID выбранного класса
-            "consent": self.in_consent.isChecked(),
-            "create_account": self.create_account_check.isChecked(),
-            "login": self.login_input.text().strip(),
-            "password": self.password_input.text(),
-        }
-
-
-# ============================================================
-# ⚙️ ДИАЛОГ (РЕДАКТОР ПСИХОЛОГИЧЕСКИХ ТЕСТОВ)
-# ============================================================
-# ==============================================================================
-# 📝 МОДУЛЬ: КОНСТРУКТОР ПСИХОЛОГИЧЕСКИХ МЕТОДИК (Senior Edition V12.5)
-# ==============================================================================
-
-
-class TestEditorDialog(QDialog):
-    """
-    Высокотехнологичный конструктор тестов.
-    Позволяет редактировать свойства (название/инструкции), лист утверждений (JSON)
-    и настраивать формулы шкал с коэффициентами.
-    """
-
-    def __init__(self, tests_service, parent=None, test_data=None):
-        """
-        Инициализация интерфейса инженера тестов с адаптивным размером.
-        """
-        super().__init__(parent)
-        from PySide6.QtWidgets import QTextEdit, QScrollArea, QFrame
-
-        self.tests_service = tests_service
-        self.test_id = test_data[0] if test_data else None
-
-        self.setWindowTitle("Инженер психологических методик (V7.2 Stable)")
-
-        # 1. РАЗРЕШАЕМ менять размер окна и разворачивать на весь экран
-        self.setWindowFlags(self.windowFlags() | Qt.WindowMinMaxButtonsHint)
-
-        # 2. УМЕНЬШАЕМ стартовый размер (620px вместо 850px) и задаем минимальный
-        self.resize(1000, 620)
-        self.setMinimumSize(780, 480)
-
-        main_container = QVBoxLayout(self)
-        main_container.setContentsMargins(15, 12, 15, 12)
-        main_container.setSpacing(10)
-
-        self.tabs = QTabWidget()
-
-        # ------------------------------------------------------------
-        # 🏷️ Вкладка 1: СВОЙСТВА (МЕТА-ДАННЫЕ)
-        # ------------------------------------------------------------
-        self.w1 = QWidget()
-        l1 = QFormLayout(self.w1)
-        l1.setContentsMargins(20, 15, 20, 15)
-        l1.setSpacing(12)
-
-        self.e_code = QLineEdit(test_data[1] if test_data else "")
-        self.e_code.setPlaceholderText("Системный код методики (напр. OSR_2026)")
-        self.e_code.setMinimumHeight(35)
-
-        self.e_name = QLineEdit(test_data[2] if test_data else "")
-        self.e_name.setPlaceholderText("Официальное название методики")
-        self.e_name.setMinimumHeight(35)
-
-        # Текстовые поля с компактной высотой
-        self.e_desc = QTextEdit()
-        self.e_desc.setPlaceholderText(
-            "Цели, задачи и краткая история создания методики..."
-        )
-        self.e_desc.setMinimumHeight(60)
-        self.e_desc.setMaximumHeight(110)
-
-        self.e_instr = QTextEdit()
-        self.e_instr.setPlaceholderText(
-            "Инструкция, которую увидит учащийся ПЕРЕД запуском теста..."
-        )
-        self.e_instr.setMinimumHeight(70)
-        self.e_instr.setMaximumHeight(120)
-
-        l1.addRow("🔑 Уникальный Код:", self.e_code)
-        l1.addRow("📝 Название методики:", self.e_name)
-        self.e_test_mode = QComboBox()
-        self.e_test_mode.addItem("Опросник Да / Нет", "yes_no")
-        self.e_test_mode.addItem("Задания с выбором вариантов", "choice")
-        l1.addRow("Тип методики:", self.e_test_mode)
-        l1.addRow("📄 Описание теста (цели):", self.e_desc)
-        l1.addRow("📖 Инструкция ученику:", self.e_instr)
-
-        # Оборачиваем свойства в ScrollArea, чтобы текст не выталкивал кнопки
-        scroll_w1 = QScrollArea()
-        scroll_w1.setWidgetResizable(True)
-        scroll_w1.setFrameShape(QFrame.NoFrame)
-        scroll_w1.setStyleSheet(
-            "QScrollArea { border: none; background: transparent; }"
-        )
-        scroll_w1.setWidget(self.w1)
-
-        # ------------------------------------------------------------
-        # ❓ Вкладка 2: ВОПРОСЫ (АНКЕТА)
-        # ------------------------------------------------------------
-        self.w2 = QWidget()
-        l2 = QVBoxLayout(self.w2)
-        l2.setContentsMargins(10, 10, 10, 10)
-        l2.setSpacing(8)
-
-        self.tbl_q = QTableWidget(0, 5)
-        self.tbl_q.setHorizontalHeaderLabels(
-            [
-                "№",
-                "Текст утверждения / задания",
-                "Ответы и баллы (JSON)",
-                "Настройка рисунков",
-                "Действие",
-            ]
-        )
-
-        h_header_q = self.tbl_q.horizontalHeader()
-        h_header_q.setSectionResizeMode(0, QHeaderView.Fixed)
-        h_header_q.setSectionResizeMode(1, QHeaderView.Stretch)
-        h_header_q.setSectionResizeMode(2, QHeaderView.Interactive)
-        h_header_q.setSectionResizeMode(3, QHeaderView.Fixed)
-        h_header_q.setSectionResizeMode(4, QHeaderView.Fixed)
-
-        self.tbl_q.setColumnWidth(0, 45)
-        self.tbl_q.setColumnWidth(2, 230)
-        self.tbl_q.setColumnWidth(3, 145)
-        self.tbl_q.setColumnWidth(4, 80)
-        self.e_test_mode.currentIndexChanged.connect(
-            self.update_question_editor_controls
-        )
-
-        l2.addWidget(self.tbl_q)
-
-        bq = QPushButton("➕ Добавить новую строку утверждения")
-        bq.setMinimumHeight(38)
-        bq.setCursor(Qt.PointingHandCursor)
-        bq.clicked.connect(self.add_q_row)
-        l2.addWidget(bq)
-
-        # ------------------------------------------------------------
-        # 📊 Вкладка 3: ПРАВИЛА ОЦЕНКИ (ШКАЛЫ)
-        # ------------------------------------------------------------
-        self.w3 = QWidget()
-        l3 = QVBoxLayout(self.w3)
-        l3.setContentsMargins(10, 10, 10, 10)
-        l3.setSpacing(8)
-
-        self.tbl_s = QTableWidget(0, 7)
-        self.tbl_s.setHorizontalHeaderLabels(
-            [
-                "Фактор/Шкала",
-                "Маппинг №№",
-                "Min",
-                "Max",
-                "Коэф.",
-                "Текст заключения",
-                "Действие",
-            ]
-        )
-
-        h_header_s = self.tbl_s.horizontalHeader()
-        h_header_s.setSectionResizeMode(5, QHeaderView.Stretch)
-
-        self.tbl_s.setColumnWidth(0, 130)
-        self.tbl_s.setColumnWidth(1, 140)
-        self.tbl_s.setColumnWidth(2, 50)
-        self.tbl_s.setColumnWidth(3, 50)
-        self.tbl_s.setColumnWidth(4, 60)
-        self.tbl_s.setColumnWidth(6, 80)
-
-        l3.addWidget(self.tbl_s)
-
-        bs = QPushButton("➕ Сформировать новую шкалу анализа")
-        bs.setMinimumHeight(38)
-        bs.setCursor(Qt.PointingHandCursor)
-        bs.clicked.connect(self.add_s_row)
-        l3.addWidget(bs)
-
-        # РЕГИСТРАЦИЯ ВКЛАДОК
-        self.tabs.addTab(scroll_w1, "🏷️ Свойства")
-        self.tabs.addTab(self.w2, "❓ Лист вопросов")
-        self.tabs.addTab(self.w3, "📊 Правила оценки")
-        main_container.addWidget(self.tabs)
-
-        # Кнопки сохранения нижнего уровня
-        self.button_box = QDialogButtonBox(
-            QDialogButtonBox.Save | QDialogButtonBox.Cancel
-        )
-        self.button_box.accepted.connect(self.on_save)
-        self.button_box.rejected.connect(self.reject)
-        self.button_box.setStyleSheet(
-            "QPushButton { min-width: 110px; min-height: 38px; font-weight: bold; }"
-        )
-        main_container.addWidget(self.button_box)
-
-        # Если мы в режиме ПРАВКИ — восстанавливаем дерево теста из БД
-        if self.test_id:
-            self.load_structure()
-
-    # ==========================================================================
-    # 🗑️ ТЕХНИЧЕСКАЯ ЛОГИКА ТАБЛИЦ (УДАЛЕНИЕ И НУМЕРАЦИЯ)
-    # ==========================================================================
-
-    def create_del_btn(self, table: QTableWidget) -> QPushButton:
-        """Создание кнопки удаления с динамическим определением позиции."""
-        btn = QPushButton("🗑️")
-        btn.setFixedWidth(40)
-        btn.setObjectName("cancelButton")
-        btn.setCursor(Qt.PointingHandCursor)
-        # Связываем нажатие с общим методом удаления строки
-        btn.clicked.connect(lambda: self.remove_row_logic(table, btn))
-        return btn
-
-    def remove_row_logic(self, table, button):
-        """Механика удаления строки и синхронного пересчета индексов."""
-        row_idx = next(
-            (
-                row
-                for row in range(table.rowCount())
-                if any(
-                    table.cellWidget(row, column) is button
-                    for column in range(table.columnCount())
-                )
-            ),
-            -1,
-        )
-        if row_idx >= 0:
-            table.removeRow(row_idx)
-            # Перенумерация только если удален ВОПРОС (чтобы не ломать маппинг)
-            if table == self.tbl_q:
-                self.update_question_numbers()
-
-    def update_question_numbers(self):
-        """Принудительная нормализация порядковых номеров во 2-й вкладке."""
-        self.tbl_q.blockSignals(True)
-        try:
-            for row in range(self.tbl_q.rowCount()):
-                item = QTableWidgetItem(str(row + 1))
-                item.setTextAlignment(Qt.AlignCenter)
-                item.setFlags(Qt.ItemIsEnabled)  # Защита от ручной правки №
-                self.tbl_q.setItem(row, 0, item)
-        finally:
-            self.tbl_q.blockSignals(False)
-
-    # ==========================================================================
-    # 🏗️ СЕРВИСНЫЕ МЕТОДЫ ДОБАВЛЕНИЯ СТРОК (ADD ROWS)
-    # ==========================================================================
-
-    def add_q_row(self, data=None):
-        """Безопасное создание строки вопроса."""
-        row = self.tbl_q.rowCount()
-        self.tbl_q.insertRow(row)
-
-        # Индекс 0: Номер (генерируется автоматом)
-        num_item = QTableWidgetItem(str(row + 1))
-        num_item.setTextAlignment(Qt.AlignCenter)
-        num_item.setFlags(Qt.ItemIsEnabled)
-        self.tbl_q.setItem(row, 0, num_item)
-
-        # Извлечение текста (Защита от 'tuple object has no attribute get')
-        if isinstance(data, dict):
-            payload = dict(data)
-            q_text = str(payload.get("text", ""))
-            raw_opts = payload.get(
-                "options",
-                (
-                    {"Да": 1, "Нет": 0}
-                    if self.e_test_mode.currentData() == "yes_no"
-                    else {
-                        "selection_mode": "single",
-                        "options": [
-                            {"id": uuid.uuid4().hex, "text": "", "value": 0},
-                            {"id": uuid.uuid4().hex, "text": "", "value": 0},
-                        ],
-                    }
-                ),
-            )
-            question_type = str(payload.get("question_type", "single_choice"))
-            media_content = payload.get("media_content", {})
-            media_assets = payload.get("media_assets", [])
-        elif isinstance(data, (tuple, list)):
-            q_text = str(data[0] if len(data) > 0 else "")
-            raw_opts = data[1] if len(data) > 1 else {"Да": 1, "Нет": 0}
-            question_type = str(data[3]) if len(data) > 3 else "single_choice"
-            media_content = data[4] if len(data) > 4 else {}
-            media_assets = data[5] if len(data) > 5 else []
-        else:
-            q_text = ""
-            if self.e_test_mode.currentData() == "choice":
-                raw_opts = {
-                    "selection_mode": "single",
-                    "options": [
-                        {"id": uuid.uuid4().hex, "text": "", "value": 0},
-                        {"id": uuid.uuid4().hex, "text": "", "value": 0},
-                    ],
-                }
-            else:
-                raw_opts = {"Да": 1, "Нет": 0}
-            question_type = "single_choice"
-            media_content = {}
-            media_assets = []
-            payload = {}
-
-        options_text = (
-            json.dumps(raw_opts, ensure_ascii=False)
-            if isinstance(raw_opts, (dict, list))
-            else str(raw_opts)
-        )
-        payload.update(
-            {
-                "text": q_text,
-                "options": raw_opts,
-                "question_type": question_type,
-                "media_content": media_content or {},
-                "media_assets": media_assets or [],
-            }
-        )
-        question_item = QTableWidgetItem(q_text)
-        question_item.setData(Qt.UserRole, payload)
-        self.tbl_q.setItem(row, 1, question_item)
-        self.tbl_q.setItem(row, 2, QTableWidgetItem(options_text))
-
-        configure_button = QPushButton("Настроить…")
-        configure_button.clicked.connect(
-            lambda checked=False, button=configure_button: self.configure_question_row(
-                button
-            )
-        )
-        self.tbl_q.setCellWidget(row, 3, configure_button)
-        self.tbl_q.setCellWidget(row, 4, self.create_del_btn(self.tbl_q))
-        self.update_question_editor_controls()
-
-    def update_question_editor_controls(self, _index=None) -> None:
-        """Enable rich option/image editing only for the choice-based methodology."""
-        is_choice_method = self.e_test_mode.currentData() == "choice"
-        for row in range(self.tbl_q.rowCount()):
-            button = self.tbl_q.cellWidget(row, 3)
-            if button:
-                button.setEnabled(is_choice_method)
-                button.setToolTip(
-                    ""
-                    if is_choice_method
-                    else "Для этого типа методики используйте таблицу баллов JSON."
-                )
-
-    def configure_question_row(self, button: QPushButton) -> None:
-        row = next(
-            (
-                index
-                for index in range(self.tbl_q.rowCount())
-                if self.tbl_q.cellWidget(index, 3) is button
-            ),
-            -1,
-        )
-        if row < 0:
-            return
-
-        text_item = self.tbl_q.item(row, 1)
-        options_item = self.tbl_q.item(row, 2)
-        payload = dict(text_item.data(Qt.UserRole) or {})
-        payload["text"] = text_item.text() if text_item else ""
-        try:
-            payload["options"] = json.loads(options_item.text()) if options_item else {}
-        except json.JSONDecodeError as error:
-            QMessageBox.warning(
-                self,
-                "Некорректные варианты",
-                f"Исправьте JSON вариантов перед настройкой рисунков:\n{error}",
-            )
-            return
-
-        dialog = QuestionEditorDialog(payload, self)
-        if dialog.exec() != QDialog.Accepted:
-            return
-
-        updated_payload = dialog.get_question_data()
-        text_item.setText(updated_payload["text"])
-        text_item.setData(Qt.UserRole, updated_payload)
-        options_item.setText(json.dumps(updated_payload["options"], ensure_ascii=False))
-
-    def add_s_row(self, data=None):
-        """
-        🚀 Senior Logic: Создание строки правила оценки (шкалы).
-        Поддерживает 7 колонок: [0]Фактор, [1]Маппинг, [2]Min, [3]Max, [4]Коэф., [5]Заключение, [6]Действие.
-        """
-        row_pos = self.tbl_s.rowCount()
-        self.tbl_s.insertRow(row_pos)
-
-        # Разбор входного пакета данных (Безопасное извлечение)
-        if isinstance(data, (tuple, list)):
-            # Синхронизация с методом DatabaseService.get_test_full_structure (Индексы 0-5)
-            s_nm = data[0] if len(data) > 0 else "Новая шкала"
-            s_mp = data[1] if len(data) > 1 else ""
-            s_mi = data[2] if len(data) > 2 else 0
-            s_mx = data[3] if len(data) > 3 else 10
-            s_in = data[4] if len(data) > 4 else ""
-            s_cf = data[5] if len(data) > 5 else 1.0
-        elif isinstance(data, dict):
-            # Если данные переданы как словарь (через UI или Excel)
-            s_nm = data.get("name", "Фактор")
-            s_mp = data.get("mapping", "")
-            s_mi = data.get("min", 0)
-            s_mx = data.get("max", 10)
-            s_in = data.get("interpretation", "")
-            s_cf = data.get("coef", 1.0)
-        else:
-            # Для абсолютно новой пустой строки (нажата кнопка '+')
-            s_nm, s_mp, s_mi, s_mx, s_in, s_cf = (
-                "Фактор",
-                "",
-                0,
-                10,
-                "Результат анализа...",
-                1.0,
-            )
-
-        # --- СОЗДАНИЕ И ОФОРМЛЕНИЕ ЯЧЕЕК ---
-        # Мы используем str(x or '') для исключения текста "None" в интерфейсе
-
-        items = [
-            str(s_nm or ""),  # 0
-            str(s_mp or ""),  # 1
-            str(s_mi if s_mi is not None else 0),  # 2
-            str(s_mx if s_mx is not None else 10),  # 3
-            str(s_cf if s_cf is not None else 1.0),  # 4
-            str(s_in or ""),  # 5
-        ]
-
-        for col_idx, text in enumerate(items):
-            cell_item = QTableWidgetItem(text)
-
-            # Для числовых колонок (1, 2, 3, 4) делаем выравнивание по центру
-            if col_idx in [1, 2, 3, 4]:
-                cell_item.setTextAlignment(Qt.AlignCenter)
-
-            # ✨ ДОПОЛНИТЕЛЬНО: Всплывающая подсказка для длинных текстов заключения
-            if col_idx == 5:
-                cell_item.setToolTip(f"<b>Заключение по шкале:</b><br>{text}")
-
-            self.tbl_s.setItem(row_pos, col_idx, cell_item)
-
-        # 6. Вставка виджета кнопки удаления (🗑️)
-        # Мы не создаем элемент, а ставим кнопку как Widget
-        self.tbl_s.setCellWidget(row_pos, 6, self.create_del_btn(self.tbl_s))
-
-        logger.debug(f"Row {row_pos} initialized in Rules tab.")
-
-    # ==========================================================================
-    # 💾 БИЗНЕС-ЛОГИКА: СИНХРОНИЗАЦИЯ С PostgreSQL
-    # ==========================================================================
-
-    def load_structure(self) -> None:
-        """Синхронизация с БД и загрузка данных в формы."""
-        if not self.test_id:
-            return
-        self.setUpdatesEnabled(False)  # Отключаем мерцание при загрузке
-        try:
-            # Получаем 3 объекта из сервиса методик
-            qs_db, sc_db, meta_db = self.tests_service.get_test_full_structure(
-                self.test_id
-            )
-
-            # Свойства (Сверху)
-            self.e_code.setText(str(meta_db.get("code") or ""))
-            self.e_name.setText(str(meta_db.get("name") or ""))
-            self.e_desc.setPlainText(str(meta_db.get("desc") or ""))
-            self.e_instr.setPlainText(str(meta_db.get("instructions") or ""))
-            mode_index = self.e_test_mode.findData(
-                str(meta_db.get("test_mode", "yes_no"))
-            )
-            self.e_test_mode.setCurrentIndex(max(mode_index, 0))
-
-            # Вопросы
-            self.tbl_q.setRowCount(0)
-            if qs_db:
-                for q_unit in qs_db:
-                    self.add_q_row(data=q_unit)
-
-            # Шкалы (Правила)
-            self.tbl_s.setRowCount(0)
-            if sc_db:
-                for s_unit in sc_db:
-                    self.add_s_row(data=s_unit)
-
-            # ✅ ПРАВИЛЬНОЕ ИМЯ: У тебя в __init__ создана self.tabs
-            self.tabs.setCurrentIndex(0)
-
-        except Exception as error:
-            logger.error(f"Structure Render Fail: {error}")
-            QMessageBox.critical(
-                self, "Ошибка БД", f"Не удалось прочитать тест: {error}"
-            )
-            self.reject()
-        finally:
-            self.setUpdatesEnabled(True)
-
-    @Slot()
-    def on_save(self):
-        """
-        🚀 Senior Logic V12.5: Атомарное сохранение всей структуры методики.
-        Собирает свойства, вопросы с JSON-весами и правила оценки с коэффициентами.
-        """
-
-        try:
-            # --- 1. ЧТЕНИЕ И ВАЛИДАЦИЯ ОСНОВНЫХ СВОЙСТВ ---
-            t_code = self.e_code.text().strip()
-            t_name = self.e_name.text().strip()
-            # Важно: используем toPlainText() для QTextEdit
-            t_desc = self.e_desc.toPlainText().strip()
-            t_instr = self.e_instr.toPlainText().strip()
-
-            if not t_code or not t_name:
-                QMessageBox.warning(
-                    self,
-                    "Внимание",
-                    "Не заполнены обязательные поля: 'Код' или 'Название' методики.",
-                )
-                return
-
-            test_mode = str(self.e_test_mode.currentData() or "yes_no")
-
-            # --- 2. СБОР ЛИСТА ВОПРОСОВ (Таблица tbl_q) ---
-            q_pack = []
-            for r in range(self.tbl_q.rowCount()):
-                it_txt = self.tbl_q.item(r, 1)
-                it_opt = self.tbl_q.item(r, 2)
-
-                # Игнорируем пустые строки (проверка на существование объекта и текста)
-                if not it_txt or not it_txt.text().strip():
-                    continue
-
-                try:
-                    raw_json = it_opt.text().strip() if it_opt else ""
-                    options = json.loads(raw_json)
-                except json.JSONDecodeError as error:
-                    QMessageBox.warning(
-                        self,
-                        "Некорректные варианты ответа",
-                        f"В вопросе №{r + 1} указан некорректный JSON:\n{error}",
-                    )
-                    return
-
-                payload = dict(it_txt.data(Qt.UserRole) or {})
-                if test_mode == "choice":
-                    choices = (
-                        options.get("options") if isinstance(options, dict) else None
-                    )
-                    if not isinstance(choices, list) or len(choices) < 2:
-                        QMessageBox.warning(
-                            self,
-                            "Не настроено задание",
-                            f"Настройте не менее двух вариантов для задания №{r + 1}.",
-                        )
-                        return
-                    if options.get("selection_mode") not in ("single", "multiple"):
-                        QMessageBox.warning(
-                            self,
-                            "Не настроен выбор",
-                            f"Выберите одиночный или множественный выбор для задания №{r + 1}.",
-                        )
-                        return
-                    option_ids = set()
-                    for option_index, option in enumerate(choices, start=1):
-                        if not isinstance(option, dict) or not option.get("id"):
-                            QMessageBox.warning(
-                                self,
-                                "Некорректный вариант",
-                                f"Вариант №{option_index} задания №{r + 1} не имеет идентификатора.",
-                            )
-                            return
-                        option_id = str(option["id"])
-                        if option_id in option_ids:
-                            QMessageBox.warning(
-                                self,
-                                "Повтор варианта",
-                                f"Идентификатор варианта №{option_index} задания №{r + 1} повторяется.",
-                            )
-                            return
-                        option_ids.add(option_id)
-                        if not str(option.get("text", "")).strip() and not option.get(
-                            "media_key"
-                        ):
-                            QMessageBox.warning(
-                                self,
-                                "Пустой вариант",
-                                f"Укажите текст или рисунок для варианта №{option_index} задания №{r + 1}.",
-                            )
-                            return
-                        try:
-                            score = float(str(option.get("value", 0)).replace(",", "."))
-                        except (TypeError, ValueError):
-                            QMessageBox.warning(
-                                self,
-                                "Некорректный балл",
-                                f"Укажите числовой балл для варианта №{option_index} задания №{r + 1}.",
-                            )
-                            return
-                        if not math.isfinite(score) or score < 0:
-                            QMessageBox.warning(
-                                self,
-                                "Некорректный балл",
-                                "Укажите конечное неотрицательное значение баллов.",
-                            )
-                            return
-
-                    q_type = str(payload.get("question_type", "single_choice"))
-                    media_content = payload.get("media_content", {})
-                    media_assets = payload.get("media_assets", [])
-                else:
-                    if not isinstance(options, dict):
-                        QMessageBox.warning(
-                            self,
-                            "Некорректные баллы",
-                            f"Для методики Да / Нет в вопросе №{r + 1} ожидался JSON-объект.",
-                        )
-                        return
-                    q_type = "single_choice"
-                    media_content = {}
-                    media_assets = []
-
-                q_pack.append(
-                    {
-                        "order": r + 1,
-                        "text": it_txt.text().strip(),
-                        "options": options,
-                        "question_type": q_type,
-                        "media_content": media_content,
-                        "media_assets": media_assets,
-                    }
-                )
-
-            # Проверка наличия контента перед транзакцией
-            if not q_pack:
-                QMessageBox.warning(
-                    self, "Пустая методика", "Невозможно сохранить тест без вопросов."
-                )
-                return
-
-            # --- 3. СБОР ПРАВИЛ ОЦЕНКИ (Таблица tbl_s: 7 колонок) ---
-            s_pack = []
-
-            # Внутренний хелпер для безопасного считывания чисел ( Senior Style )
-            def clean_num_safe(item, default=1.0):
-                if not item or not item.text().strip():
-                    return default
-                try:
-                    # Меняем русские запятые на точки и чистим пробелы
-                    return float(item.text().replace(",", ".").strip())
-                except (ValueError, TypeError):
-                    return default
-
-            for r in range(self.tbl_s.rowCount()):
-                # Колонки: 0:Фактор, 1:Маппинг, 2:Min, 3:Max, 4:Коэф, 5:Заключение
-                it_nm = self.tbl_s.item(r, 0)
-                it_mp = self.tbl_s.item(r, 1)
-                it_mi = self.tbl_s.item(r, 2)
-                it_mx = self.tbl_s.item(r, 3)
-                it_cf = self.tbl_s.item(r, 4)
-                it_it = self.tbl_s.item(r, 5)
-
-                if not it_nm or not it_nm.text().strip():
-                    continue
-
-                # ✨ Очистка маппинга от всех пробелов (чтобы SQL видел "1,2,3" вместо "1, 2 , 3")
-                mapping_clean = it_mp.text().strip().replace(" ", "") if it_mp else ""
-
-                s_pack.append(
-                    {
-                        "name": it_nm.text().strip(),
-                        "mapping": mapping_clean,
-                        "min": int(clean_num_safe(it_mi, 0)),
-                        "max": clean_num_safe(it_mx, 10.0),
-                        "coef": clean_num_safe(it_cf, 1.0),
-                        "interpretation": it_it.text().strip() if it_it else "",
-                    }
-                )
-
-            # --- 4. ВЗАИМОДЕЙСТВИЕ С БАЗОЙ ДАННЫХ (Транзакционный блок) ---
-            test_config = {"test_mode": test_mode}
-            if not self.test_id:
-                new_test_id = self.tests_service.create_test_with_structure(
-                    t_code, t_name, t_desc, t_instr, test_config, q_pack, s_pack
-                )
-                self.test_id = new_test_id
-                logger.info(f"Создан новый тест. Получен UUID: {self.test_id}")
-            else:
-                self.tests_service.ensure_test_structure_editable(self.test_id)
-                self.tests_service.save_test_structure(
-                    self.test_id,
-                    q_pack,
-                    s_pack,
-                    metadata={
-                        "code": t_code,
-                        "name": t_name,
-                        "description": t_desc,
-                        "instructions": t_instr,
-                        "config": test_config,
-                    },
-                )
-
-            # --- 5. ОБНОВЛЕНИЕ ГРАФИЧЕСКОГО ИНТЕРФЕЙСА (Refresh UI) ---
-            # Поиск родительского Dashboard для обновления списка тестов на главном экране
-            current_parent = self.parent()
-            while current_parent:
-                if hasattr(current_parent, "refresh_tests_table"):
-                    current_parent.refresh_tests_table()
-                    break
-                current_parent = current_parent.parent()
-
-            QMessageBox.information(
-                self,
-                "✅ Сохранено успешно",
-                f"Методика '{t_name}' полностью синхронизирована с базой данных школы.",
-            )
-            self.accept()
-
-        except Exception as global_error:
-            # Обработка всех непредвиденных сбоев (БД, типы, JSON)
-            logger.error(f"FATAL ERROR during test save: {global_error}")
-            import traceback
-
-            traceback.print_exc()
-            QMessageBox.critical(
-                self,
-                "Критическая ошибка сохранения",
-                f"Система не смогла записать данные.\n\nПричина: {str(global_error)}",
-            )
-
-
-class NotificationDialog(QDialog):
-    """Модальное окно центра уведомлений (Senior Style)"""
-
-    def __init__(self, users_service: UsersService, user_id, parent=None):
-        super().__init__(parent)
-        self.users_service = users_service
-        self.user_id = user_id
-
-        self.setWindowTitle("🔔 Центр уведомлений системы")
-        self.setFixedSize(650, 450)
-        self.setStyleSheet(load_stylesheet())
-
-        layout = QVBoxLayout(self)
-
-        # Таблица уведомлений
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Дата", "Категория", "Тема", "Статус"])
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.setSelectionBehavior(QTableWidget.SelectRows)
-
-        layout.addWidget(self.table)
-
-        # Кнопки управления
-        btn_layout = QHBoxLayout()
-        self.btn_mark_read = QPushButton("📖 Прочитать")
-        self.btn_delete = QPushButton("🗑️ Очистить")
-        self.btn_delete.setObjectName("cancelButton")  # Красная кнопкаhelder
-
-        self.btn_mark_read.clicked.connect(self.on_mark_read)
-        self.btn_delete.clicked.connect(self.on_delete)
-
-        btn_layout.addWidget(self.btn_mark_read)
-        btn_layout.addWidget(self.btn_delete)
-        btn_layout.addStretch()
-        layout.addLayout(btn_layout)
-
-        self.refresh_data()
-
-    def refresh_data(self):
-        """Обновление списка уведомлений с улучшенной визуализацией (Senior V11.5)"""
-        # 1. Защита интерфейса: отключаем отрисовку на время массовой вставки
-        self.table.setUpdatesEnabled(False)
-        self.table.setRowCount(0)
-
-        try:
-            # Получаем данные: id[0], title[1], message[2], type[3], is_read[4], date[5]
-            notifications = self.users_service.get_user_notifications(self.user_id)
-
-            for i, row in enumerate(notifications):
-                n_id, n_title, n_message, n_type, is_read, n_date = row
-
-                self.table.insertRow(i)
-
-                # --- ПОДГОТОВКА ЭЛЕМЕНТОВ ---
-
-                # Колонка 0: Дата
-                date_str = str(n_date)[:16] if n_date else "---"
-                item_date = QTableWidgetItem(date_str)
-                item_date.setTextAlignment(Qt.AlignCenter)
-
-                # Колонка 1: Категория (тип)
-                type_text = str(n_type).upper()
-                item_type = QTableWidgetItem(type_text)
-                item_type.setTextAlignment(Qt.AlignCenter)
-
-                # Цветовая схема типов
-                if n_type in ["warning", "danger", "критично"]:
-                    item_type.setForeground(Qt.red)
-                elif n_type in ["info", "system"]:
-                    item_type.setForeground(Qt.blue)
-
-                # Колонка 2: Заголовок
-                item_title = QTableWidgetItem(str(n_title))
-                item_title.setToolTip(
-                    str(n_message)
-                )  # Показ текста сообщения при наведении
-                item_title.setData(
-                    Qt.UserRole, str(n_id)
-                )  # UUID для методов mark_read/delete
-
-                # Колонка 3: Статус
-                status_text = "✓ Просмотрено" if is_read else "НОВОЕ ✨"
-                item_status = QTableWidgetItem(status_text)
-                item_status.setTextAlignment(Qt.AlignCenter)
-
-                # --- ВИЗУАЛЬНЫЕ АКЦЕНТЫ ДЛЯ НЕПРОЧИТАННЫХ ---
-                if not is_read:
-                    bold_font = item_status.font()
-                    bold_font.setBold(True)
-                    item_status.setFont(bold_font)
-                    item_title.setFont(bold_font)
-                    item_status.setForeground(Qt.darkBlue)
-
-                # --- ЗАПОЛНЕНИЕ ТАБЛИЦЫ ---
-                cells = [item_date, item_type, item_title, item_status]
-                for col_idx, item in enumerate(cells):
-                    # Делаем ячейки только для чтения (как в остальном коде Dashboard)
-                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                    self.table.setItem(i, col_idx, item)
-
-        except Exception as e:
-            logger.error(f"❌ Ошибка рендеринга центра уведомлений: {e}")
-
-        finally:
-            # 3. Возвращаем отрисовку обратно
-            self.table.setUpdatesEnabled(True)
-
-    def on_mark_read(self):
-        row = self.table.currentRow()
-        if row >= 0:
-            notif_id = self.table.item(row, 2).data(Qt.UserRole)
-            self.users_service.mark_notification_read(notif_id)
-            self.refresh_data()
-
-    def on_delete(self):
-        row = self.table.currentRow()
-        if row >= 0:
-            notif_id = self.table.item(row, 2).data(Qt.UserRole)
-            self.users_service.delete_notification(notif_id)
-            self.refresh_data()
-
-
-# ==============================================================================
-# 🔑 ДИАЛОГ СМЕНЫ ПАРОЛЯ АДМИНИСТРАТОРА / СОТРУДНИКА
-# ==============================================================================
-
-
-class ChangePasswordDialog(QDialog):
-    """Модальное окно для безопасной смены собственного пароля учетной записи."""
-
-    def __init__(self, auth_service, db_service, user_data, parent=None):
-        super().__init__(parent)
-        self.auth_service = auth_service
-        self.db_service = db_service
-        self.user_data = user_data
-
-        self.setWindowTitle("Смена пароля учетной записи")
-        self.setFixedSize(450, 320)
-        self.setStyleSheet(load_stylesheet())
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(25, 20, 25, 20)
-        layout.setSpacing(12)
-
-        lbl_title = QLabel(
-            f"Смена пароля: <b>{self.user_data.get('login', 'User')}</b>"
-        )
-        lbl_title.setStyleSheet("font-size: 15px; color: #2E7D32;")
-        layout.addWidget(lbl_title)
-
-        form = QFormLayout()
-        form.setSpacing(10)
-
-        self.in_old = QLineEdit()
-        self.in_old.setEchoMode(QLineEdit.Password)
-        self.in_old.setPlaceholderText("Текущий пароль...")
-
-        self.in_new = QLineEdit()
-        self.in_new.setEchoMode(QLineEdit.Password)
-        self.in_new.setPlaceholderText("Минимум 8 символов...")
-
-        self.in_confirm = QLineEdit()
-        self.in_confirm.setEchoMode(QLineEdit.Password)
-        self.in_confirm.setPlaceholderText("Повторите новый пароль...")
-
-        for inp in (self.in_old, self.in_new, self.in_confirm):
-            inp.setMinimumHeight(38)
-
-        form.addRow("Старый пароль:*", self.in_old)
-        form.addRow("Новый пароль:*", self.in_new)
-        form.addRow("Подтверждение:*", self.in_confirm)
-        layout.addLayout(form)
-
-        btns = QHBoxLayout()
-        btns.setSpacing(10)
-        self.btn_save = QPushButton("💾 Сохранить новый пароль")
-        self.btn_save.setMinimumHeight(42)
-        self.btn_save.setCursor(Qt.PointingHandCursor)
-        self.btn_save.clicked.connect(self.handle_save)
-
-        self.btn_cancel = QPushButton("Отмена")
-        self.btn_cancel.setMinimumHeight(42)
-        self.btn_cancel.setObjectName("cancelButton")
-        self.btn_cancel.clicked.connect(self.reject)
-
-        btns.addWidget(self.btn_save)
-        btns.addWidget(self.btn_cancel)
-        layout.addLayout(btns)
-
-    def handle_save(self):
-        old_pwd = self.in_old.text()
-        new_pwd = self.in_new.text()
-        confirm_pwd = self.in_confirm.text()
-
-        if not old_pwd or not new_pwd.strip():
-            QMessageBox.warning(self, "Внимание", "Заполните все обязательные поля!")
-            return
-
-        if len(new_pwd) < 8 or len(new_pwd.encode("utf-8")) > 72:
-            QMessageBox.warning(
-                self,
-                "Внимание",
-                "Новый пароль должен содержать не менее 8 символов и не более 72 байт в UTF-8!",
-            )
-            return
-
-        if new_pwd != confirm_pwd:
-            QMessageBox.warning(
-                self, "Внимание", "Новый пароль и подтверждение не совпадают!"
-            )
-            return
-        # Проверяем старый пароль по базе
-        try:
-            with self.db_service.get_cursor() as cur:
-                cur.execute(
-                    "SELECT password_hash FROM psychology.users WHERE id = %s::uuid;",
-                    (str(self.user_data["id"]),),
-                )
-                row = cur.fetchone()
-                if not row or not self.auth_service.verify_password(old_pwd, row[0]):
-                    QMessageBox.critical(
-                        self, "Отказ", "Текущий (старый) пароль введен неверно!"
-                    )
-                    return
-
-            # Хешируем и обновляем пароль
-            new_hash = self.auth_service.get_password_hash(new_pwd)
-            self.db_service.change_user_password(str(self.user_data["id"]), new_hash)
-
-            QMessageBox.information(self, "Успех", "Пароль успешно обновлен!")
-            self.accept()
-        except Exception as e:
-            logger.error(f"Password change error: {e}")
-            QMessageBox.critical(self, "Ошибка БД", f"Не удалось изменить пароль:\n{e}")

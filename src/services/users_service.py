@@ -76,6 +76,33 @@ class UsersService:
             new_values={"deleted": True},
         )
 
+    # Добавлено 30.11.2026: доступ к сведениям о школе для сотрудников.
+    def get_school_info(
+        self, school_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        self._require_role(self._STAFF_ROLES, "просмотр сведений о школе")
+        return self.db.get_school_info(school_id)
+
+    def update_school_info(
+        self,
+        school_id: Optional[str],
+        school_name: str,
+        address: Optional[str],
+        phone: Optional[str],
+        email: Optional[str],
+        director_name: Optional[str],
+    ) -> None:
+        self._require_role(self._ADMIN_ROLES, "изменение сведений о школе")
+        self.db.update_school_info(
+            school_id, school_name, address, phone, email, director_name
+        )
+        self._log_audit(
+            "UPDATE_SCHOOL_INFO",
+            "schools",
+            record_id=str(school_id) if school_id else None,
+            new_values={"school_name": school_name.strip()},
+        )
+
     def get_user_notifications(
         self, user_id: str, only_unread: bool = False
     ) -> List[Tuple]:

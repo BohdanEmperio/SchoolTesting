@@ -148,6 +148,18 @@ class ExtendedTestsDatabase(FakeDatabase):
             ("archive_report_to_db", session_id, file_path, file_bytes, user_id)
         )
 
+    def get_archived_reports(self):
+        self.calls.append(("get_archived_reports",))
+        return [("report-id", "S-1", "Методика", "docx", "psychologist", None, 512)]
+
+    def get_archived_report_file(self, report_id):
+        self.calls.append(("get_archived_report_file", report_id))
+        return {
+            "file_path": "report.docx",
+            "report_format": "docx",
+            "file_data": b"report-data",
+        }
+
 
 def test_only_admin_can_delete_test():
     database = ExtendedTestsDatabase()
@@ -183,6 +195,32 @@ def test_staff_can_use_extended_test_and_report_operations():
     ]
 
 
+def test_staff_can_read_archive_and_audits_report_download():
+    database = ExtendedTestsDatabase()
+    service = OperationsService(
+        database, actor_role="psychologist", actor_user_id="psychologist-id"
+    )
+
+    assert service.get_archived_reports()[0][0] == "report-id"
+    assert service.get_archived_report_file("report-id")["file_data"] == b"report-data"
+    assert database.calls == [
+        ("get_archived_reports",),
+        ("get_archived_report_file", "report-id"),
+    ]
+    assert database.audit_calls == [
+        (
+            "DOWNLOAD_ARCHIVED_REPORT",
+            {
+                "table_name": "test_reports",
+                "user_id": "psychologist-id",
+                "record_id": "report-id",
+                "old_values": None,
+                "new_values": {"report_format": "docx"},
+            },
+        )
+    ]
+
+
 @pytest.mark.parametrize("role", [None, "student"])
 @pytest.mark.parametrize(
     "operation",
@@ -192,6 +230,8 @@ def test_staff_can_use_extended_test_and_report_operations():
         lambda service: service.parse_pdf_methodology("file.pdf"),
         lambda service: service.get_detailed_report_data("session-1"),
         lambda service: service.archive_report_to_db("s1", "r.docx", b"x", "u1"),
+        lambda service: service.get_archived_reports(),
+        lambda service: service.get_archived_report_file("report-id"),
     ],
 )
 def test_student_or_anonymous_cannot_use_staff_test_operations(role, operation):

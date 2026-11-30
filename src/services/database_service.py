@@ -28,11 +28,20 @@ import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
-import pdfplumber
 from psycopg2 import pool
 
 from config.settings import settings
 from src.services.encryption_service import EncryptionService
+
+from src.services.backup_audit_service import (
+    create_database_backup as _create_database_backup,
+    export_audit_logs_to_excel as _export_audit_logs_to_excel,
+    format_sql_value as _format_sql_value_helper,
+    get_last_backup_info as _get_last_backup_info,
+)
+from src.services.pdf_methodology_parser import (
+    parse_pdf_methodology as _parse_pdf_methodology,
+)
 
 # Настройка глобального регистратора системных событий
 logger = logging.getLogger(__name__)
@@ -311,6 +320,79 @@ class DatabaseService:
         with self.get_cursor() as cursor:
             cursor.execute(query)
             return cursor.fetchall()
+
+    # Добавлено 30.11.2026: получение и обновление сведений о школе.
+    def get_school_info(
+        self, school_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        school_id = school_id or self.DEFAULT_SCHOOL_ID
+        with self.get_cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, school_name, address, phone, email, director_name_enc
+                FROM psychology.schools
+                WHERE id = %s::uuid;
+                """,
+                (school_id,),
+            )
+            row = cursor.fetchone()
+
+        if not row:
+            return None
+
+        return {
+            "id": str(row[0]),
+            "school_name": row[1] or "",
+            "address": row[2] or "",
+            "phone": row[3] or "",
+            "email": row[4] or "",
+            "director_name": self.encryption_service.decrypt(row[5]) if row[5] else "",
+        }
+
+    def update_school_info(
+        self,
+        school_id: Optional[str],
+        school_name: str,
+        address: Optional[str],
+        phone: Optional[str],
+        email: Optional[str],
+        director_name: Optional[str],
+    ) -> None:
+        clean_name = (school_name or "").strip()
+        clean_address = (address or "").strip() or None
+        clean_phone = (phone or "").strip() or None
+        clean_email = (email or "").strip().lower()
+        if not clean_name:
+            raise ValueError("Название школы не может быть пустым.")
+        if clean_email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", clean_email):
+            raise ValueError("Укажите корректный адрес электронной почты.")
+
+        target_school_id = school_id or self.DEFAULT_SCHOOL_ID
+        director_name_enc = self.encryption_service.encrypt_optional(
+            (director_name or "").strip()
+        )
+        with self.get_cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE psychology.schools
+                SET school_name = %s,
+                    address = %s,
+                    phone = %s,
+                    email = %s,
+                    director_name_enc = %s
+                WHERE id = %s::uuid;
+                """,
+                (
+                    clean_name,
+                    clean_address,
+                    clean_phone,
+                    clean_email or None,
+                    director_name_enc,
+                    target_school_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError("Не удалось найти сведения о школе для обновления.")
 
     def add_class(self, title: str, parallel: int, letter: str) -> str:
         """Добавление новой записи в структуру школы."""
@@ -1611,6 +1693,47 @@ class DatabaseService:
             )
             logger.info(f"💾 Файл отчета заархивирован в БД для сессии: {session_id}")
 
+    # Добавлено 30.11.2026: чтение списка архивных отчётов и файла по ID.
+    def get_archived_reports(self) -> List[Tuple]:
+        with self.get_cursor() as cursor:
+            cursor.execute("""
+                SELECT
+                    r.id,
+                    s.student_code,
+                    t.test_name,
+                    r.report_format,
+                    u.login,
+                    r.generated_at,
+                    COALESCE(octet_length(r.file_data), 0)
+                FROM psychology.test_reports r
+                JOIN psychology.test_sessions sess ON sess.id = r.session_id
+                JOIN psychology.students s ON s.id = sess.student_id
+                JOIN psychology.psychological_tests t ON t.id = sess.test_id
+                LEFT JOIN psychology.users u ON u.id = r.generated_by
+                ORDER BY r.generated_at DESC;
+                """)
+            return cursor.fetchall()
+
+    def get_archived_report_file(self, report_id: str) -> Optional[Dict[str, Any]]:
+        with self.get_cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT file_path, report_format, file_data
+                FROM psychology.test_reports
+                WHERE id = %s::uuid;
+                """,
+                (report_id,),
+            )
+            row = cursor.fetchone()
+
+        if not row:
+            return None
+        return {
+            "file_path": row[0],
+            "report_format": row[1],
+            "file_data": row[2],
+        }
+
     # ============================================================
     # 🏆 ОТЧЕТНОСТЬ И РЕЗУЛЬТАТЫ
     # ============================================================
@@ -1848,194 +1971,8 @@ class DatabaseService:
     # ==========================================================================
 
     def parse_pdf_methodology(self, file_path_src: str) -> Dict[str, Any]:
-        """
-        🚀 ВЫСОКОТЕХНОЛОГИЧНЫЙ AI ПАРСЕР PDF (Senior Edition V12.0).
-
-        Особенности и защита:
-        - Изолирует зону утверждений строго после '1. ' (исключает ложные номера из истории/описания).
-        - Ищет номера только в начале строк, защищая от совпадений вида 'больницы № 20'.
-        - Исключает дублирование номеров через seen_orders (защита uq_test_question_order).
-        - Поддерживает дробные коэффициенты с запятыми ('1,2' -> 1.2) и max_score.
-        """
-        test_structure = {
-            "name": "",
-            "description": "",
-            "instructions": "",
-            "questions": [],
-            "scales": [],
-        }
-
-        try:
-            with pdfplumber.open(file_path_src) as source_pdf:
-                # 1. Извлечение полного сырого текста документа
-                full_raw_text = "\n".join(
-                    [page.extract_text() or "" for page in source_pdf.pages]
-                )
-
-                # 2. Сепарация контента: отсекаем блок ключей, шкал и бланков
-                sections = re.split(
-                    r"(Ключ|Регистрационный бланк|Интерпретация|Справочные данные|Ответы на|Обработка)",
-                    full_raw_text,
-                    maxsplit=1,
-                    flags=re.IGNORECASE,
-                )
-                question_text_zone = sections[0]
-
-                # 3. 🛡️ СТРОГОЕ ЗОНИРОВАНИЕ: находим начало реального первого вопроса
-                start_of_questions = re.search(r"(?:^|\n)\s*1\.\s+", question_text_zone)
-
-                if start_of_questions:
-                    # Метаданные (название, описание, инструкция) строго ДО вопроса №1
-                    metadata_chunk = question_text_zone[
-                        : start_of_questions.start()
-                    ].strip()
-                    # Вопросы строго НАЧИНАЯ с вопроса №1
-                    only_questions_zone = question_text_zone[
-                        start_of_questions.start() :
-                    ]
-                else:
-                    metadata_chunk = question_text_zone
-                    only_questions_zone = question_text_zone
-
-                # Обработка метаданных теста
-                clean_lines = [
-                    line.strip()
-                    for line in metadata_chunk.split("\n")
-                    if len(line.strip()) > 3
-                ]
-                if clean_lines:
-                    test_structure["name"] = clean_lines[0]
-                    desc_body = "\n".join(clean_lines[1:])
-
-                    if "инструкция" in desc_body.lower():
-                        meta_parts = re.split(
-                            r"(Инструкция[:\s]+)", desc_body, flags=re.IGNORECASE
-                        )
-                        test_structure["description"] = (
-                            meta_parts[0].strip().replace("\n", " ")
-                        )
-                        test_structure["instructions"] = (
-                            "".join(meta_parts[1:]).strip().replace("\n", " ")
-                        )
-                    else:
-                        test_structure["description"] = desc_body.replace("\n", " ")
-                        test_structure["instructions"] = (
-                            "Инструкция прилагается к списку утверждений."
-                        )
-                else:
-                    test_structure["name"] = "Психологическая методика"
-                    test_structure["description"] = "Диагностический опросник"
-                    test_structure["instructions"] = (
-                        "Внимательно прочитайте утверждения и ответьте на них."
-                    )
-
-                # 4. 📋 ПАРСИНГ ВОПРОСОВ (Только из зоны утверждений и только с начала строки)
-                # Шаблон: (начало строки) -> (цифры) -> точка -> текст до следующего номера в начале строки
-                q_pattern = r"(?:^|\n)\s*(\d+)\.\s*([^\n].*?)(?=(?:\n\s*\d+\.|\Z))"
-                q_matches = re.findall(q_pattern, only_questions_zone, re.DOTALL)
-
-                seen_orders = set()
-                for num_str, body_text in q_matches:
-                    q_num = int(num_str)
-                    clean_text = " ".join(body_text.split()).strip()
-
-                    # Жесткая защита от повторов и пустых записей
-                    if q_num not in seen_orders and clean_text:
-                        seen_orders.add(q_num)
-                        test_structure["questions"].append(
-                            {
-                                "order": q_num,
-                                "text": clean_text,
-                                "options": json.dumps(
-                                    {"Да": 1, "Нет": 0}, ensure_ascii=False
-                                ),
-                            }
-                        )
-
-                # Гарантируем сортировку по возрастанию номеров (1..N)
-                test_structure["questions"].sort(key=lambda x: x["order"])
-
-                # 5. 📊 ПАРСИНГ ШКАЛ, КОЭФФИЦИЕНТОВ И MAX-БАЛЛОВ ИЗ ТАБЛИЦ
-                seen_scales = set()
-                for page in source_pdf.pages:
-                    for current_table in page.extract_tables() or []:
-                        if not current_table or not current_table[0]:
-                            continue
-
-                        header_str = " ".join(
-                            [str(cell).lower() for cell in current_table[0] if cell]
-                        )
-                        if any(
-                            keyword in header_str
-                            for keyword in ["шкала", "сужден", "номер", "коэф"]
-                        ):
-                            for data_row in current_table[1:]:
-                                if len(data_row) >= 2 and data_row[0] and data_row[1]:
-                                    scale_name = (
-                                        str(data_row[0]).strip().replace("\n", " ")
-                                    )
-
-                                    # Защита от дублей шкал при многостраничных таблицах
-                                    if not scale_name or scale_name in seen_scales:
-                                        continue
-
-                                    seen_scales.add(scale_name)
-
-                                    # Извлечение коэффициента
-                                    coef_val = 1.0
-                                    if len(data_row) > 2 and data_row[2]:
-                                        try:
-                                            raw_coef = (
-                                                str(data_row[2])
-                                                .replace(",", ".")
-                                                .replace("\n", "")
-                                                .strip()
-                                            )
-                                            coef_val = float(
-                                                re.sub(r"[^\d.]", "", raw_coef)
-                                            )
-                                        except (ValueError, TypeError):
-                                            coef_val = 1.0
-
-                                    # Извлечение Max балла
-                                    max_v = 10.0
-                                    if len(data_row) > 3 and data_row[3]:
-                                        try:
-                                            raw_max = (
-                                                str(data_row[3])
-                                                .replace(",", ".")
-                                                .replace("\n", "")
-                                                .strip()
-                                            )
-                                            max_v = float(
-                                                re.sub(r"[^\d.]", "", raw_max)
-                                            )
-                                        except (ValueError, TypeError):
-                                            max_v = 10.0
-
-                                    test_structure["scales"].append(
-                                        {
-                                            "name": scale_name,
-                                            "mapping": str(data_row[1])
-                                            .replace(" ", "")
-                                            .replace("\n", ""),
-                                            "coef": coef_val,
-                                            "min": 0,
-                                            "max": max_v,
-                                            "interpretation": f"Результат анализа по шкале: '{scale_name}'",
-                                        }
-                                    )
-
-            logger.info(
-                f"AI Success: Методика распознана успешно. "
-                f"Вопросов: {len(test_structure['questions'])}, Шкал: {len(test_structure['scales'])}."
-            )
-            return test_structure
-
-        except Exception as error:
-            logger.error(f"SYSTEM AI_PARSER FATAL ERROR: {error}")
-            traceback.print_exc()
-            raise error
+        """Разбирает психологическую методику из PDF-файла."""
+        return _parse_pdf_methodology(file_path_src)
 
     # ==========================================================================
     # ⚙️ [БЛОК 8] : ТЕХНИЧЕСКОЕ ОБСЛУЖИВАНИЕ СИСТЕМЫ
@@ -2124,270 +2061,24 @@ class DatabaseService:
 
     @staticmethod
     def _format_sql_value(value: Any) -> str:
-        """Форматирует значение Python для вставки в SQL-дамп."""
-        if value is None:
-            return "NULL"
-        if isinstance(value, bool):
-            return "TRUE" if value else "FALSE"
-        if isinstance(value, (int, float)):
-            return str(value)
-        if isinstance(value, (bytes, memoryview)):
-            return f"decode('{bytes(value).hex()}', 'hex')"
-        if isinstance(value, (dict, list)):
-            esc_json = json.dumps(value, ensure_ascii=False).replace("'", "''")
-            return f"'{esc_json}'::jsonb"
-        esc_text = str(value).replace("'", "''")
-        return f"'{esc_text}'"
-
-    # ==========================================================================
-    # 💾 [БЛОК: ОБСЛУЖИВАНИЕ, БЭКАПЫ И АУДИТ 152-ФЗ]
-    # ==========================================================================
+        """Форматирует значение для SQL-дампа."""
+        return _format_sql_value_helper(value)
 
     def create_database_backup(
         self, backup_filepath: str, user_id: Optional[str] = None
     ) -> Tuple[bool, str]:
-        """
-        🚀 Создание полной резервной копии базы данных (.sql).
-        Двухуровневая стратегия:
-          1. Попытка нативного дампа через pg_dump.
-          2. Автономный Python-экспорт данных схемы psychology (гарантия работы).
-        Запись операции в psychology.backup_logs.
-        """
-        import os
-        import subprocess
-        import sys
-        from datetime import datetime
-
-        start_time = datetime.now()
-        success = False
-        err_msg = ""
-
-        # --- Стратегия 1: Попытка через pg_dump ---
-        pg_dump_bin = "pg_dump"
-        if sys.platform == "win32":
-            for ver in ["18", "17", "16", "15"]:
-                candidate = f"C:\\Program Files\\PostgreSQL\\{ver}\\bin\\pg_dump.exe"
-                if os.path.exists(candidate):
-                    pg_dump_bin = candidate
-                    break
-
-        env = os.environ.copy()
-        env["PGPASSWORD"] = str(settings.DB_PASSWORD)
-
-        cmd = [
-            pg_dump_bin,
-            "-h",
-            str(settings.DB_HOST),
-            "-p",
-            str(settings.DB_PORT),
-            "-U",
-            str(settings.DB_USER),
-            "-d",
-            str(settings.DB_NAME),
-            "-n",
-            str(settings.DB_SCHEMA),
-            "-F",
-            "p",
-            "-f",
-            backup_filepath,
-        ]
-
-        try:
-            res = subprocess.run(
-                cmd, env=env, capture_output=True, text=True, timeout=60
-            )
-            if (
-                res.returncode == 0
-                and os.path.exists(backup_filepath)
-                and os.path.getsize(backup_filepath) > 0
-            ):
-                success = True
-                logger.info(
-                    f"Нативный бэкап через pg_dump успешно создан: {backup_filepath}"
-                )
-            else:
-                err_msg = res.stderr or "pg_dump завершился с ошибкой"
-        except Exception as e:
-            err_msg = str(e)
-
-        # --- Стратегия 2: Автономный генератор SQL-дампа (Fallback) ---
-        if not success:
-            try:
-                logger.warning(
-                    f"pg_dump недоступен ({err_msg}). Запуск встроенного генератора дампа..."
-                )
-                tables = [
-                    "academic_years",
-                    "schools",
-                    "classes",
-                    "students",
-                    "users",
-                    "data_processing_consent",
-                    "psychological_tests",
-                    "test_questions",
-                    "test_question_media",
-                    "test_scales",
-                    "question_scale_mapping",
-                    "test_sessions",
-                    "answers",
-                    "test_results",
-                    "scale_results",
-                    "test_reports",
-                    "notifications",
-                    "audit_logs",
-                ]
-
-                with self.get_cursor() as cur:
-                    with open(backup_filepath, "w", encoding="utf-8") as f:
-                        f.write(f"-- РЕЗЕРВНАЯ КОПИЯ: {settings.DB_NAME}\n")
-                        f.write(f"-- Схема: {settings.DB_SCHEMA}\n")
-                        f.write(
-                            f"-- Дата формирования: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                        )
-                        f.write("SET search_path TO psychology, public;\n\n")
-
-                        for tbl in tables:
-                            cur.execute(f"SELECT * FROM psychology.{tbl};")
-                            rows = cur.fetchall()
-                            if not rows:
-                                continue
-                            colnames = [d[0] for d in cur.description]
-                            f.write(f"-- Таблица: {tbl} (записей: {len(rows)})\n")
-                            for r in rows:
-                                vals = [self._format_sql_value(v) for v in r]
-                                cols_sql = ", ".join(colnames)
-                                vals_sql = ", ".join(vals)
-                                f.write(
-                                    f"INSERT INTO psychology.{tbl} ({cols_sql}) VALUES ({vals_sql}) ON CONFLICT DO NOTHING;\n"
-                                )
-                            f.write("\n")
-                success = True
-                err_msg = ""
-                logger.info(
-                    f"Встроенный SQL-дамп успешно сформирован: {backup_filepath}"
-                )
-            except Exception as py_err:
-                err_msg = f"Ошибка резервного копирования: {py_err}"
-                logger.error(err_msg)
-
-        # Фиксация в таблице backup_logs
-        file_size = (
-            os.path.getsize(backup_filepath)
-            if (os.path.exists(backup_filepath) and success)
-            else 0
-        )
-        end_time = datetime.now()
-        status_val = "completed" if success else "failed"
-
-        try:
-            with self.get_cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO psychology.backup_logs 
-                    (backup_type, backup_path, backup_size_bytes, status, started_at, completed_at, error_message, created_by)
-                    VALUES ('full', %s, %s, %s, %s, %s, %s, %s::uuid);
-                """,
-                    (
-                        backup_filepath,
-                        file_size,
-                        status_val,
-                        start_time,
-                        end_time,
-                        err_msg if not success else None,
-                        user_id,
-                    ),
-                )
-                self.log_audit_event(
-                    "CREATE_BACKUP",
-                    table_name="backup_logs",
-                    user_id=user_id,
-                    new_values={
-                        "status": status_val,
-                        "backup_path": backup_filepath,
-                    },
-                    cursor=cur,
-                )
-        except Exception as log_err:
-            logger.error(f"Не удалось записать журнал бэкапа: {log_err}")
-
-        return success, err_msg
+        """Создаёт резервную копию через выделенный сервис бэкапов."""
+        return _create_database_backup(self, backup_filepath, user_id)
 
     def get_last_backup_info(self) -> Optional[Dict[str, Any]]:
-        """Получает информацию о последнем успешном бэкапе из базы данных."""
-        try:
-            with self.get_cursor() as cur:
-                cur.execute("""
-                    SELECT backup_path, backup_size_bytes, completed_at 
-                    FROM psychology.backup_logs 
-                    WHERE status = 'completed' 
-                    ORDER BY completed_at DESC 
-                    LIMIT 1;
-                """)
-                row = cur.fetchone()
-                if row:
-                    return {"path": row[0], "size": row[1] or 0, "date": row[2]}
-        except Exception as e:
-            logger.error(f"Ошибка получения данных последнего бэкапа: {e}")
-        return None
+        """Возвращает данные о последней успешной резервной копии."""
+        return _get_last_backup_info(self)
 
     def export_audit_logs_to_excel(
         self, output_path: str, user_id: Optional[str] = None
     ) -> None:
-        """
-        📋 Выгрузка журналов безопасности и аудита действий по 152-ФЗ в Excel.
-        Формирует два листа: системные действия пользователей и факты выгрузки протоколов.
-        """
-        import pandas as pd
-
-        with self.get_cursor() as cur:
-            # 1. Журнал аудита действий пользователей
-            cur.execute("""
-                SELECT 
-                    a.timestamp as "Дата/Время",
-                    COALESCE(u.login, 'Система') as "Пользователь",
-                    COALESCE(u.role::text, '---') as "Роль",
-                    a.action as "Действие",
-                    a.table_name as "Таблица",
-                    COALESCE(a.new_values::text, '---') as "Параметры"
-                FROM psychology.audit_logs a
-                LEFT JOIN psychology.users u ON a.user_id = u.id
-                ORDER BY a.timestamp DESC;
-            """)
-            audit_rows = cur.fetchall()
-            audit_cols = [desc[0] for desc in cur.description]
-            df_audit = pd.DataFrame(audit_rows, columns=audit_cols)
-
-            # 2. Журнал выгрузки психологических отчетов
-            cur.execute("""
-                SELECT 
-                    r.generated_at as "Дата формирования",
-                    COALESCE(u.login, '---') as "Сотрудник",
-                    r.report_type as "Тип отчета",
-                    r.report_format as "Формат",
-                    COALESCE(r.file_path, 'Хранилище БД') as "Путь файла"
-                FROM psychology.test_reports r
-                LEFT JOIN psychology.users u ON r.generated_by = u.id
-                ORDER BY r.generated_at DESC;
-            """)
-            rep_rows = cur.fetchall()
-            rep_cols = [desc[0] for desc in cur.description]
-            df_reports = pd.DataFrame(rep_rows, columns=rep_cols)
-
-        # Excel cannot store timezone-aware timestamps; keep displayed local time.
-        for dataframe in (df_audit, df_reports):
-            for column in dataframe.select_dtypes(include=["datetimetz"]).columns:
-                dataframe[column] = dataframe[column].dt.tz_localize(None)
-
-        with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
-            df_audit.to_excel(writer, sheet_name="Аудит действий", index=False)
-            df_reports.to_excel(writer, sheet_name="Выгрузки протоколов", index=False)
-        self.log_audit_event(
-            "EXPORT_AUDIT_LOGS",
-            table_name="audit_logs",
-            user_id=user_id,
-            new_values={"file_path": output_path},
-        )
-        logger.info(f"Журнал аудита успешно выгружен: {output_path}")
+        """Экспортирует журналы аудита через выделенный сервис бэкапов."""
+        _export_audit_logs_to_excel(self, output_path, user_id)
 
     def change_user_password(self, user_id: str, new_password_hash: str) -> None:
         """Смена хеша пароля пользователя с фиксацией в журнале аудита."""

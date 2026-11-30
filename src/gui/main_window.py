@@ -16,6 +16,7 @@ from src.gui.auth_window import AuthWindow
 from src.gui.psychologist.psychologist_dashboard import PsychologistDashboard
 from src.gui.student.student_dashboard import StudentDashboard
 from src.gui.styles.live_reload import load_stylesheet
+from src.gui.widgets.change_password_dialog import ChangePasswordDialog
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,11 @@ class MainWindow(QMainWindow):
         menubar = self.menuBar()
         file_menu = menubar.addMenu("Файл")
 
+        self.change_password_action = QAction("🔑 Сменить пароль", self)
+        self.change_password_action.setEnabled(False)
+        self.change_password_action.triggered.connect(self.open_change_password_dialog)
+        file_menu.addAction(self.change_password_action)
+
         logout_action = QAction("🚪 Сменить пользователя", self)
         logout_action.setShortcut("Ctrl+L")
         logout_action.triggered.connect(self.logout)
@@ -96,6 +102,7 @@ class MainWindow(QMainWindow):
             widget = self.stacked_widget.widget(0)
             self.stacked_widget.removeWidget(widget)
             widget.deleteLater()
+        self.change_password_action.setEnabled(False)
 
         # ✅ Определяем кабинет в зависимости от роли
         if role == "admin":
@@ -120,6 +127,7 @@ class MainWindow(QMainWindow):
 
         self.stacked_widget.addWidget(dashboard)
         self.stacked_widget.setCurrentWidget(dashboard)
+        self.change_password_action.setEnabled(True)
 
         # Обновляем сообщение внизу
         login_name = user_data.get("login", "User")
@@ -147,8 +155,20 @@ class MainWindow(QMainWindow):
         )
         if reply == QMessageBox.Yes:
             self.current_user = None
+            self.change_password_action.setEnabled(False)
             self.status_bar.showMessage("Ожидание входа...")
             self.show_auth_window()
+
+    def open_change_password_dialog(self, _checked=False):
+        if not self.current_user:
+            return
+        dialog = ChangePasswordDialog(
+            auth_service=self.auth_service,
+            db_service=self.db_service,
+            user_data=self.current_user,
+            parent=self,
+        )
+        dialog.exec()
 
     def show_about(self):
         """Диалог 'О программе'"""

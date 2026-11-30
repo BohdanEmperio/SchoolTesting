@@ -7,13 +7,19 @@ import pytest
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QWidget,
 )
 
 
-from src.gui.admin.admin_dashboard import AdminDashboard, StudentDialog
+from src.gui.admin.admin_dashboard import (
+    AdminDashboard,
+    ArchivedReportsDialog,
+    ChangePasswordDialog,
+    StudentDialog,
+)
 from src.gui.psychologist.psychologist_dashboard import PsychologistDashboard
 from src.gui.student.student_dashboard import StudentDashboard
 from src.services.tests_service import TestsService as RoleAwareTestsService
@@ -40,6 +46,19 @@ class DashboardDatabase:
 
     def get_user_notifications(self, user_id, only_unread=False):
         return []
+
+    def get_school_info(self, school_id=None):
+        return {
+            "id": school_id or "school-id",
+            "school_name": "Школа",
+            "address": "Адрес",
+            "phone": "+7",
+            "email": "school@example.test",
+            "director_name": "Директор",
+        }
+
+    def update_school_info(self, *args):
+        self.calls.append(("update_school_info", args))
 
     def add_student_with_account(self, *args):
         self.calls.append(("add_student_with_account", args))
@@ -92,7 +111,15 @@ def test_psychologist_can_manage_but_not_delete_classes(psychologist_dashboard):
     assert buttons_by_text["➕ Добавить класс"].isEnabled()
     assert buttons_by_text["✏️ Переименовать"].isEnabled()
     assert not buttons_by_text["🗑️ Расформировать"].isEnabled()
-    assert dashboard.tabs.count() == 4
+    assert dashboard.tabs.count() == 5
+    school_index = next(
+        index for index, name in enumerate(tab_names) if "Школа" in name
+    )
+    school_fields = dashboard.tabs.widget(school_index).findChildren(
+        QLineEdit
+    )
+    assert school_fields
+    assert all(field.isReadOnly() for field in school_fields)
 
 
 def test_double_clicking_class_filters_student_list(psychologist_dashboard):
@@ -141,6 +168,192 @@ class MinimalAdminDashboard(AdminDashboard):
 
     def manual_refresh_all(self):
         pass
+
+
+class MinimalSchoolDashboard(AdminDashboard):
+    def create_main_tab(self):
+        return QWidget()
+
+    def create_users_tab(self):
+        return QWidget()
+
+    def create_classes_tab(self):
+        return QWidget()
+
+    def create_students_tab(self):
+        return QWidget()
+
+    def create_results_tab(self):
+        return QWidget()
+
+    def create_tests_tab(self):
+        return QWidget()
+
+    def create_settings_tab(self):
+        return QWidget()
+
+    def manual_refresh_all(self):
+        pass
+
+
+def test_admin_can_edit_school_information(qapp, monkeypatch):
+    database = DashboardDatabase()
+    dashboard = MinimalSchoolDashboard(
+        None, database, {"id": "admin-id", "role": "admin"}
+    )
+    dashboard.school_name_input.setText("Новая школа")
+    dashboard.school_address_input.setText("Новый адрес")
+    dashboard.school_phone_input.setText("+7")
+    dashboard.school_email_input.setText("new@example.test")
+    dashboard.school_director_input.setText("Новый директор")
+    monkeypatch.setattr(
+        "src.gui.admin.admin_dashboard.QMessageBox.information", lambda *args: None
+    )
+
+    dashboard.on_save_school_clicked()
+
+    assert database.calls == [
+        (
+            "update_school_info",
+            (
+                "school-id",
+                "Новая школа",
+                "Новый адрес",
+                "+7",
+                "new@example.test",
+                "Новый директор",
+            ),
+        )
+    ]
+    dashboard.close()
+
+
+def test_psychologist_can_view_but_cannot_save_school_information(
+    qapp, monkeypatch
+):
+    database = DashboardDatabase()
+    dashboard = MinimalSchoolDashboard(
+        None, database, {"id": "psychologist-id", "role": "psychologist"}
+    )
+    warnings = []
+    monkeypatch.setattr(
+        "src.gui.admin.admin_dashboard.QMessageBox.warning",
+        lambda *args: warnings.append(args),
+    )
+
+    assert dashboard.school_name_input.isReadOnly()
+    assert dashboard.school_name_input.text() == "Школа"
+    assert dashboard.btn_save_school.isHidden()
+    dashboard.on_save_school_clicked()
+
+    assert warnings
+    assert database.calls == []
+    dashboard.close()
+
+
+@pytest.mark.parametrize("role", ["admin", "psychologist", "student"])
+def test_password_dialog_uses_auth_service_for_every_role(qapp, monkeypatch, role):
+    class FakeAuthService:
+        def __init__(self):
+            self.calls = []
+
+        def change_own_password(self, *args):
+            self.calls.append(args)
+
+    auth_service = FakeAuthService()
+    dialog = ChangePasswordDialog(
+        auth_service,
+        None,
+        {"id": "user-id", "login": "user", "role": role},
+    )
+    dialog.in_old.setText("OldPassword1")
+    dialog.in_new.setText("NewPassword1")
+    dialog.in_confirm.setText("NewPassword1")
+    monkeypatch.setattr(
+        "src.gui.admin.admin_dashboard.QMessageBox.information", lambda *args: None
+    )
+
+    dialog.handle_save()
+
+    assert auth_service.calls == [
+        ("user-id", "OldPassword1", "NewPassword1", "NewPassword1")
+    ]
+    dialog.close()
+
+
+def test_archived_report_dialog_downloads_selected_report(qapp, monkeypatch, tmp_path):
+    class FakeTestsService:
+        def __init__(self):
+            self.downloaded = []
+
+        def get_archived_reports(self):
+            return [
+                (
+                    "report-id",
+                    "S-1",
+                    "Методика",
+                    "docx",
+                    "psychologist",
+                    "2026-11-30",
+                    2048,
+                )
+            ]
+
+        def get_archived_report_file(self, report_id):
+            self.downloaded.append(report_id)
+            return {
+                "file_path": "report.docx",
+                "report_format": "docx",
+                "file_data": b"archived-report",
+            }
+
+    service = FakeTestsService()
+    dialog = ArchivedReportsDialog(service)
+    target_path = tmp_path / "download.docx"
+    monkeypatch.setattr(
+        "src.gui.admin.admin_dashboard.QFileDialog.getSaveFileName",
+        lambda *_args: (str(target_path), "DOCX (*.docx)"),
+    )
+    monkeypatch.setattr(
+        "src.gui.admin.admin_dashboard.QMessageBox.information", lambda *args: None
+    )
+    dialog.table.selectRow(0)
+
+    dialog.on_download_clicked()
+
+    assert service.downloaded == ["report-id"]
+    assert target_path.read_bytes() == b"archived-report"
+    assert dialog.table.item(0, 6).text() == "2.00"
+    dialog.close()
+
+
+@pytest.mark.parametrize("role", ["admin", "psychologist", "student"])
+def test_main_window_disables_password_action_after_logout(qapp, monkeypatch, role):
+    from src.gui.main_window import MainWindow
+
+    class FakeDashboard(QWidget):
+        def __init__(self, *_args):
+            super().__init__()
+
+    monkeypatch.setattr("src.gui.main_window.AdminDashboard", FakeDashboard)
+    monkeypatch.setattr(
+        "src.gui.main_window.PsychologistDashboard", FakeDashboard
+    )
+    monkeypatch.setattr("src.gui.main_window.StudentDashboard", FakeDashboard)
+    window = MainWindow(
+        None, DashboardDatabase(), user_data={"id": "user-id", "role": role}
+    )
+    assert window.change_password_action.isEnabled()
+    monkeypatch.setattr(
+        "src.gui.main_window.QMessageBox.question",
+        lambda *_args: QMessageBox.Yes,
+    )
+    monkeypatch.setattr(window, "show_auth_window", lambda: None)
+
+    window.logout()
+
+    assert not window.change_password_action.isEnabled()
+    window.close()
 
 
 def test_admin_retains_class_deletion_access(qapp):

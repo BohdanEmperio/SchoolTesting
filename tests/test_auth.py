@@ -301,6 +301,71 @@ class TestAuth:
         assert service.authenticate_user("student", "any-password") is None
         assert json.loads(database.cursor.calls[1][1][3])["reason"] == reason
 
+    def test_change_own_password_updates_hash_and_audits_success(self):
+        from src.services.auth_service import AuthService
+
+        database = PasswordChangeDatabase("old-hash")
+        service = AuthService(database)
+        service.verify_password = lambda password, hashed: (
+            password == "OldPassword1" and hashed == "old-hash"
+        )
+        service.get_password_hash = lambda password: f"hashed:{password}"
+
+        service.change_own_password(
+            "user-id", "OldPassword1", "NewPassword1", "NewPassword1"
+        )
+
+        assert database.cursor.updated_values == ("hashed:NewPassword1", "user-id")
+        audit_params = database.cursor.audit_values
+        assert audit_params[:3] == ("user-id", "CHANGE_PASSWORD", "user-id")
+        assert json.loads(audit_params[3]) == {"self_service": True}
+        assert database.cursor.context_exit_exception is None
+
+    def test_change_own_password_commits_failure_audit_before_raising(self):
+        from src.services.auth_service import AuthService, PasswordChangeError
+
+        database = PasswordChangeDatabase("stored-hash")
+        service = AuthService(database)
+        service.verify_password = lambda *_args: False
+
+        with pytest.raises(PasswordChangeError, match="пароль введён неверно"):
+            service.change_own_password(
+                "user-id", "WrongPassword1", "NewPassword1", "NewPassword1"
+            )
+
+        audit_params = database.cursor.audit_values
+        assert audit_params[:3] == (
+            "user-id",
+            "CHANGE_PASSWORD_FAILED",
+            "user-id",
+        )
+        assert json.loads(audit_params[3]) == {"reason": "invalid_old_password"}
+        assert database.cursor.context_exit_exception is None
+        assert database.cursor.updated_values is None
+
+    @pytest.mark.parametrize(
+        ("old_password", "new_password", "confirm_password"),
+        [
+            ("", "NewPassword1", "NewPassword1"),
+            ("OldPassword1", "short", "short"),
+            ("OldPassword1", "NewPassword1", "DifferentPassword1"),
+            ("OldPassword1", "я" * 37, "я" * 37),
+        ],
+    )
+    def test_change_own_password_rejects_invalid_input_before_database_access(
+        self, old_password, new_password, confirm_password
+    ):
+        from src.services.auth_service import AuthService, PasswordChangeError
+
+        class UnavailableDatabase:
+            def get_cursor(self):
+                raise AssertionError("Invalid input must be rejected before DB access.")
+
+        with pytest.raises(PasswordChangeError):
+            AuthService(UnavailableDatabase()).change_own_password(
+                "user-id", old_password, new_password, confirm_password
+            )
+
 
 class RegistrationDatabase:
     def __init__(self, has_admin):
@@ -360,6 +425,43 @@ class LoginCursor:
 class LoginDatabase:
     def __init__(self, user_row):
         self.cursor = LoginCursor(user_row)
+
+    def get_cursor(self):
+        return self.cursor
+
+
+class PasswordChangeCursor:
+    def __init__(self, database):
+        self.database = database
+        self.result = None
+        self.updated_values = None
+        self.audit_values = None
+        self.context_exit_exception = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *_args):
+        self.context_exit_exception = exc_type
+        return False
+
+    def execute(self, query, params=None):
+        normalized_query = " ".join(query.split())
+        if normalized_query.startswith("SELECT password_hash"):
+            self.result = (self.database.password_hash,)
+        elif normalized_query.startswith("UPDATE psychology.users"):
+            self.updated_values = params
+        elif normalized_query.startswith("INSERT INTO psychology.audit_logs"):
+            self.audit_values = params
+
+    def fetchone(self):
+        return self.result
+
+
+class PasswordChangeDatabase:
+    def __init__(self, password_hash):
+        self.password_hash = password_hash
+        self.cursor = PasswordChangeCursor(self)
 
     def get_cursor(self):
         return self.cursor

@@ -442,3 +442,22 @@ class TestsService:
             record_id=session_id,
             new_values={"report_format": "docx"},
         )
+
+    # Добавлено 30.11.2026: доступ сотрудников к архиву протоколов.
+    def get_archived_reports(self) -> List[Tuple]:
+        self._require_role(self._STAFF_ROLES, "просмотр архива протоколов")
+        return self.db.get_archived_reports()
+
+    def get_archived_report_file(
+        self, report_id: str
+    ) -> Optional[Dict[str, Any]]:
+        self._require_role(self._STAFF_ROLES, "скачивание архивного протокола")
+        report = self.db.get_archived_report_file(report_id)
+        if report is not None:
+            self._log_audit(
+                "DOWNLOAD_ARCHIVED_REPORT",
+                "test_reports",
+                record_id=report_id,
+                new_values={"report_format": report.get("report_format")},
+            )
+        return report

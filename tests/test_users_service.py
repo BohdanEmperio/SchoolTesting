@@ -21,6 +21,13 @@ class FakeUsersDatabase:
     def delete_user(self, user_id):
         self.calls.append(("delete_user", user_id))
 
+    def get_school_info(self, school_id=None):
+        self.calls.append(("get_school_info", school_id))
+        return {"id": school_id or "school-id", "school_name": "Школа"}
+
+    def update_school_info(self, *args):
+        self.calls.append(("update_school_info", args))
+
     def get_user_notifications(self, user_id, only_unread=False):
         self.calls.append(("get_user_notifications", user_id, only_unread))
         return [("n1", "Тема", "Текст", "info", False, "2026-11-30")]
@@ -88,6 +95,69 @@ def test_non_admin_cannot_manage_users(role, operation):
 
     assert database.calls == []
     assert database.audit_calls == []
+
+
+@pytest.mark.parametrize("role", ["admin", "psychologist"])
+def test_staff_can_read_school_information(role):
+    database = FakeUsersDatabase()
+    service = UsersService(database, actor_role=role)
+
+    assert service.get_school_info("school-id") == {
+        "id": "school-id",
+        "school_name": "Школа",
+    }
+    assert database.calls == [("get_school_info", "school-id")]
+
+
+@pytest.mark.parametrize("role", [None, "student"])
+def test_non_staff_cannot_read_school_information(role):
+    database = FakeUsersDatabase()
+    service = UsersService(database, actor_role=role)
+
+    with pytest.raises(PermissionError):
+        service.get_school_info("school-id")
+
+    assert database.calls == []
+
+
+def test_only_admin_can_update_school_information_and_audit_change():
+    database = FakeUsersDatabase()
+    service = UsersService(database, actor_role="admin", actor_user_id="admin-id")
+
+    service.update_school_info(
+        "school-id", " Новая школа ", "Адрес", "+7", "school@example.test", "Директор"
+    )
+
+    assert database.calls == [
+        (
+            "update_school_info",
+            (
+                "school-id",
+                " Новая школа ",
+                "Адрес",
+                "+7",
+                "school@example.test",
+                "Директор",
+            ),
+        )
+    ]
+    assert database.audit_calls == [
+        (
+            "UPDATE_SCHOOL_INFO",
+            {
+                "table_name": "schools",
+                "user_id": "admin-id",
+                "record_id": "school-id",
+                "old_values": None,
+                "new_values": {"school_name": "Новая школа"},
+            },
+        )
+    ]
+
+    psychologist = UsersService(database, actor_role="psychologist")
+    with pytest.raises(PermissionError):
+        psychologist.update_school_info("school-id", "Другие данные", "", "", "", None)
+    assert len(database.calls) == 1
 
 
 @pytest.mark.parametrize("role", ["admin", "psychologist", "student"])

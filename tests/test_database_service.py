@@ -9,6 +9,53 @@ import pytest
 from src.services.database_service import DatabaseService
 
 
+def test_database_service_delegates_to_extracted_modules(monkeypatch):
+    import src.services.database_service as database_module
+
+    service = object.__new__(DatabaseService)
+    calls = []
+
+    def fake_backup(db_service, path, user_id):
+        calls.append(("backup", db_service, path, user_id))
+        return True, ""
+
+    def fake_last_backup(db_service):
+        calls.append(("last_backup", db_service))
+        return {"path": "backup.sql", "size": 1, "date": None}
+
+    def fake_export(db_service, path, user_id):
+        calls.append(("export", db_service, path, user_id))
+
+    def fake_parse(path):
+        calls.append(("parse", path))
+        return {"name": "Parsed"}
+
+    monkeypatch.setattr(
+        database_module, "_format_sql_value_helper", lambda value: f"formatted:{value}"
+    )
+    monkeypatch.setattr(database_module, "_create_database_backup", fake_backup)
+    monkeypatch.setattr(database_module, "_get_last_backup_info", fake_last_backup)
+    monkeypatch.setattr(database_module, "_export_audit_logs_to_excel", fake_export)
+    monkeypatch.setattr(database_module, "_parse_pdf_methodology", fake_parse)
+
+    assert service._format_sql_value("value") == "formatted:value"
+    assert service.create_database_backup("backup.sql", "user-id") == (True, "")
+    assert service.get_last_backup_info() == {
+        "path": "backup.sql",
+        "size": 1,
+        "date": None,
+    }
+    service.export_audit_logs_to_excel("audit.xlsx", "user-id")
+    assert service.parse_pdf_methodology("methodology.pdf") == {"name": "Parsed"}
+
+    assert calls == [
+        ("backup", service, "backup.sql", "user-id"),
+        ("last_backup", service),
+        ("export", service, "audit.xlsx", "user-id"),
+        ("parse", "methodology.pdf"),
+    ]
+
+
 def test_insert_student_record_encrypts_names_and_limits_student_code(monkeypatch):
     service = object.__new__(DatabaseService)
     encrypted_values = []
@@ -930,7 +977,8 @@ def test_parse_pdf_methodology_extracts_questions_and_scale_data(monkeypatch):
             pass
 
     monkeypatch.setattr(
-        "src.services.database_service.pdfplumber.open", lambda _path: FakePdf()
+        "src.services.pdf_methodology_parser.pdfplumber.open",
+        lambda _path: FakePdf(),
     )
 
     result = service.parse_pdf_methodology("methodology.pdf")
@@ -945,3 +993,130 @@ def test_parse_pdf_methodology_extracts_questions_and_scale_data(monkeypatch):
     assert result["scales"][0]["mapping"] == "1,2"
     assert result["scales"][0]["coef"] == 1.2
     assert result["scales"][0]["max"] == 8.5
+
+
+def test_school_info_decrypts_director_and_uses_default_id(monkeypatch):
+    service = object.__new__(DatabaseService)
+
+    class FakeEncryptionService:
+        def decrypt(self, value):
+            assert value == b"encrypted-director"
+            return "Иванов Иван"
+
+        def encrypt_optional(self, value):
+            assert value == "Петров Пётр"
+            return b"encrypted-new-director"
+
+    class FakeCursor:
+        rowcount = 1
+
+        def __init__(self):
+            self.calls = []
+            self.fetchone_result = (
+                "school-id",
+                "Школа",
+                "Адрес",
+                "+7",
+                "school@example.test",
+                b"encrypted-director",
+            )
+
+        def execute(self, query, params):
+            self.calls.append((" ".join(query.split()), params))
+
+        def fetchone(self):
+            return self.fetchone_result
+
+    cursor = FakeCursor()
+    service._encryption_service = FakeEncryptionService()
+
+    @contextmanager
+    def fake_get_cursor():
+        yield cursor
+
+    monkeypatch.setattr(service, "get_cursor", fake_get_cursor)
+
+    assert service.get_school_info() == {
+        "id": "school-id",
+        "school_name": "Школа",
+        "address": "Адрес",
+        "phone": "+7",
+        "email": "school@example.test",
+        "director_name": "Иванов Иван",
+    }
+    assert cursor.calls[0][1] == (DatabaseService.DEFAULT_SCHOOL_ID,)
+
+    service.update_school_info(
+        None,
+        "  Новая школа  ",
+        "  Новый адрес  ",
+        "  +7  ",
+        " SCHOOL@EXAMPLE.TEST ",
+        "Петров Пётр",
+    )
+    update_query, update_params = cursor.calls[1]
+    assert "UPDATE psychology.schools" in update_query
+    assert update_params == (
+        "Новая школа",
+        "Новый адрес",
+        "+7",
+        "school@example.test",
+        b"encrypted-new-director",
+        DatabaseService.DEFAULT_SCHOOL_ID,
+    )
+
+
+def test_update_school_info_rejects_invalid_values_before_database_access():
+    service = object.__new__(DatabaseService)
+
+    class UnavailableDatabaseService:
+        pass
+
+    def fail_if_called():
+        raise AssertionError("Invalid school data must be rejected before DB access.")
+
+    service.get_cursor = fail_if_called
+    service._encryption_service = UnavailableDatabaseService()
+
+    with pytest.raises(ValueError, match="Название школы"):
+        service.update_school_info(None, " ", "", "", "", None)
+    with pytest.raises(ValueError, match="электронной почты"):
+        service.update_school_info(
+            None, "Школа", "", "", "invalid-email", None
+        )
+
+
+def test_archived_report_queries_return_metadata_and_file(monkeypatch):
+    service = object.__new__(DatabaseService)
+
+    class FakeCursor:
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, query, params=None):
+            self.calls.append((" ".join(query.split()), params))
+
+        def fetchall(self):
+            return [("report-id", "S-1", "Методика", "docx", "psychologist", None, 512)]
+
+        def fetchone(self):
+            return ("report.docx", "docx", b"report-bytes")
+
+    cursor = FakeCursor()
+
+    @contextmanager
+    def fake_get_cursor():
+        yield cursor
+
+    monkeypatch.setattr(service, "get_cursor", fake_get_cursor)
+
+    assert service.get_archived_reports() == [
+        ("report-id", "S-1", "Методика", "docx", "psychologist", None, 512)
+    ]
+    assert "octet_length(r.file_data)" in cursor.calls[0][0]
+    assert service.get_archived_report_file("report-id") == {
+        "file_path": "report.docx",
+        "report_format": "docx",
+        "file_data": b"report-bytes",
+    }
+    assert cursor.calls[1][1] == ("report-id",)

@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from src.gui.student.test_taking_view import TestTakingView
 from src.gui.styles.live_reload import load_stylesheet
+from src.gui.widgets.change_password_dialog import ChangePasswordDialog
 from src.services.students_service import StudentsService
 from src.services.tests_service import TestsService
 
@@ -182,6 +183,10 @@ class StudentDashboard(QWidget):
 
         # Блок кнопок внизу профиля
         bottom_layout = QHBoxLayout()
+        self.btn_change_password = QPushButton("🔑 Сменить пароль")
+        self.btn_change_password.setMinimumHeight(45)
+        self.btn_change_password.clicked.connect(self.on_change_password_clicked)
+
         logout_btn = QPushButton("🚪 Выйти из кабинета")
         logout_btn.setMinimumHeight(45)
         logout_btn.setFixedWidth(220)
@@ -189,12 +194,23 @@ class StudentDashboard(QWidget):
         # безопаснее закрывать виджет через self.parent() или прямое обращение
         logout_btn.clicked.connect(self._handle_logout)
 
+        bottom_layout.addWidget(self.btn_change_password)
         bottom_layout.addWidget(logout_btn)
         bottom_layout.addStretch()
         layout.addLayout(bottom_layout)
 
         layout.addStretch()
         return container
+
+    @Slot()
+    def on_change_password_clicked(self):
+        dialog = ChangePasswordDialog(
+            auth_service=self.auth_service,
+            db_service=self.db_service,
+            user_data=self.user_data,
+            parent=self,
+        )
+        dialog.exec()
 
     # ============================================================
     # 🧠 БИЗНЕС-ЛОГИКА И ОБРАБОТКА ДАННЫХ
